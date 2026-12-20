@@ -1,0 +1,15 @@
+{
+  "name": "codexhost-project-board",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Codex Host extension: horizontal project board for the sidebar thread list.",
+  "scripts": {
+    "test": "node --test --test-force-exit backend.test.mjs board.test.mjs native.test.mjs web.test.mjs",
+    "screenshots": "node docs/screenshots/capture.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^30.1.3",
+    "playwright": "^1.62.0"
+  }
+}

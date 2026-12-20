@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Project Board demo</title>
+    <link rel="stylesheet" href="../../style.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #f6f7f9;
+      }
+      #root {
+        height: 100vh;
+        min-height: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { mountBoard } from "../../page.mjs";
+
+      const assets = await fetch("./assets.json").then((response) => response.json());
+      const now = Date.now();
+      const minute = 60 * 1000;
+      const hour = 60 * minute;
+      const day = 24 * hour;
+      const ago = (ms) => now - ms;
+
+      const base = {
+        archived: false,
+        unread: false,
+        state: "idle",
+        gitBranch: "",
+        hostThreadId: "",
+        threadId: "",
+        parentThreadId: "",
+        subagent: false,
+      };
+      const session = (id, harnessId, cwd, title, updatedAtMs, extra = {}) => ({
+        ...base,
+        id: `${harnessId}:${id}`,
+        nativeId: id,
+        harnessId,
+        cwd,
+        title,
+        updatedAtMs,
+        createdAtMs: updatedAtMs - hour,
+        hostThreadId: extra.hostThreadId || `host-${id}`,
+        ...extra,
+      });
+
+      const web = "/Users/demo/Projects/atlas-web";
+      const api = "/Users/demo/Projects/atlas-api";
+      const docs = "/Users/demo/Projects/atlas-docs";
+      const mobile = "/Users/demo/Projects/atlas-mobile";
+      const ci = "/Users/demo/Projects/atlas-ci";
+      const notes = "/Users/demo/Projects/atlas-notes";
+
+      const sessions = [
+        session("pin", "codex", web, "发布 2.4.0 版本说明", ago(2 * hour), {
+          hostPinned: true,
+        }),
+        session("run", "deepseek-harness", web, "生成 Release Notes 草稿", ago(1 * minute), {
+          state: "running",
+        }),
+        session("wait", "claude-code", web, "确认灰度回滚策略", ago(3 * minute), {
+          state: "waiting",
+        }),
+        session("done", "qoder", web, "补齐邀请码过期提示", ago(4 * hour), {
+          unread: true,
+        }),
+        session("parent", "deepseek-harness", web, "重构结算页组件", ago(6 * hour)),
+        session("c1", "qoder", web, "修复金额格式化", ago(28 * minute), {
+          parentThreadId: "host-parent",
+          hostPinned: true,
+        }),
+        session("c2", "deepseek-harness", web, "补充空状态插画", ago(day + 2 * hour), {
+          parentThreadId: "host-parent",
+        }),
+        session("c3", "codex", web, "拆分订单摘要组件", ago(day + 4 * hour), {
+          parentThreadId: "host-parent",
+        }),
+        session("c4", "claude-code", web, "接入新的表单校验", ago(2 * day), {
+          parentThreadId: "host-parent",
+        }),
+        session("c5", "workbuddy", web, "整理埋点命名", ago(2 * day + 3 * hour), {
+          parentThreadId: "host-parent",
+        }),
+        session("c6", "qoder", web, "回归优惠券叠加", ago(3 * day), {
+          parentThreadId: "host-parent",
+        }),
+        session("c7", "pi", web, "补齐移动端断点", ago(3 * day + 5 * hour), {
+          parentThreadId: "host-parent",
+        }),
+        session("c8", "zcode", web, "更新组件文档", ago(4 * day), {
+          parentThreadId: "host-parent",
+        }),
+        session("role", "claude-code", web, "整理 API 变更清单", ago(2 * hour), {
+          roleSnapshot: {
+            slug: "frontend-designer",
+            name: "前端设计师",
+            avatar: "builtin:frontend-otter",
+            accentColor: "rose",
+          },
+        }),
+        session("sub", "codex", web, "拆分接口类型定义", ago(5 * hour)),
+        session("sub1", "codex", web, "Beauvoir", ago(5 * hour), {
+          parentThreadId: "host-sub",
+          subagent: true,
+          agentNickname: "Beauvoir",
+        }),
+        session("sub2", "codex", web, "Ohm", ago(5 * hour + minute), {
+          parentThreadId: "host-sub",
+          subagent: true,
+          agentNickname: "Ohm",
+        }),
+        session("sub3", "codex", web, "Schrodinger", ago(5 * hour + 2 * minute), {
+          parentThreadId: "host-sub",
+          subagent: true,
+          agentNickname: "Schrodinger",
+        }),
+        session("web1", "codex", web, "评审新版导航结构", ago(day + hour)),
+        session("web2", "deepseek-harness", web, "补充可访问性说明", ago(day + 5 * hour)),
+        session("web3", "qoder", web, "升级图标依赖", ago(5 * day)),
+
+        session("api1", "codex", api, "补充 OpenAPI 示例", ago(7 * hour)),
+        session("api2", "claude-code", api, "梳理限流与重试策略", ago(day + 3 * hour)),
+        session("api3", "deepseek-harness", api, "迁移鉴权中间件", ago(4 * day)),
+        session("api4", "qoder", api, "归档旧版 SDK 说明", ago(10 * day)),
+
+        session("doc1", "deepseek-harness", docs, "更新安装与升级指南", ago(3 * hour)),
+        session("doc2", "codex", docs, "整理常见问题索引", ago(day + 6 * hour)),
+        session("doc3", "workbuddy", docs, "补充多账号说明", ago(6 * day)),
+
+        session("ci1", "deepseek-harness", ci, "重建预览环境", ago(1 * minute), {
+          state: "running",
+        }),
+        session("ci2", "codex", ci, "跑 Playwright 回归", ago(18 * minute), {
+          state: "running",
+        }),
+        session("ci3", "qoder", ci, "生成构建产物对比", ago(day + 2 * hour)),
+
+        session("notes1", "claude-code", notes, "整理本周评审纪要", ago(10 * minute), {
+          unread: true,
+        }),
+        session("notes2", "deepseek-harness", notes, "归档会议行动项", ago(day + 4 * hour)),
+
+        session("mob1", "claude-code", mobile, "处理崩溃日志聚合", ago(30 * minute), {
+          state: "waiting",
+        }),
+        session("mob2", "codex", mobile, "优化离线缓存提示", ago(5 * hour)),
+        session("mob3", "pi", mobile, "修复深色模式闪白", ago(2 * day)),
+        session("mob4", "deepseek-harness", mobile, "补充推送权限说明", ago(8 * day)),
+
+        session("gm-child", "codex", web, "接入群聊交互卡片", ago(18 * minute), {
+          parentThreadId: "host-gm1",
+        }),
+      ];
+
+      const workspaces = [
+        {
+          path: web,
+          title: "atlas-web",
+          workspaceId: "ws-web",
+          sessionIds: [],
+          createdAt: "2026-01-02T00:00:00.000Z",
+        },
+        {
+          path: api,
+          title: "atlas-api",
+          workspaceId: "ws-api",
+          sessionIds: [],
+          createdAt: "2026-01-03T00:00:00.000Z",
+        },
+        {
+          path: docs,
+          title: "atlas-docs",
+          workspaceId: "ws-docs",
+          sessionIds: [],
+          createdAt: "2026-01-04T00:00:00.000Z",
+        },
+        {
+          path: mobile,
+          title: "atlas-mobile",
+          workspaceId: "ws-mobile",
+          sessionIds: [],
+          createdAt: "2026-01-05T00:00:00.000Z",
+        },
+        {
+          path: ci,
+          title: "atlas-ci",
+          workspaceId: "ws-ci",
+          sessionIds: [],
+          createdAt: "2026-01-06T00:00:00.000Z",
+        },
+        {
+          path: notes,
+          title: "atlas-notes",
+          workspaceId: "ws-notes",
+          sessionIds: [],
+          createdAt: "2026-01-07T00:00:00.000Z",
+        },
+      ];
+
+      const snapshot = {
+        generatedAt: now,
+        sessions,
+        meta: {
+          truncated: false,
+          index: "adapters",
+          adapters: [],
+          unsupported: [],
+          registry: [],
+          workspaceRegistryAvailable: true,
+          workspaces,
+          groups: [
+            {
+              roomId: "room-frontend",
+              title: "前端评审群",
+              avatar: "mosaic",
+              defaultCwd: web,
+              updatedAt: new Date(ago(20 * minute)).toISOString(),
+              lastMessageAtMs: ago(20 * minute),
+              lastSeq: 18,
+              pinned: false,
+              members: [
+                {
+                  threadId: "host-gm1",
+                  displayName: "前端设计师",
+                  roleSnapshot: {
+                    slug: "frontend-designer",
+                    name: "前端设计师",
+                    avatar: "builtin:frontend-otter",
+                    accentColor: "rose",
+                  },
+                },
+                {
+                  threadId: "host-gm2",
+                  displayName: "代码审查员",
+                  roleSnapshot: {
+                    slug: "code-reviewer",
+                    name: "代码审查员",
+                    avatar: "builtin:code-reviewer",
+                    accentColor: "blue",
+                  },
+                },
+              ],
+            },
+          ],
+          harnessIcons: assets.icons,
+          roleAvatars: { "frontend-otter": assets.avatar },
+        },
+      };
+
+      const prefs = {
+        view: "workspace",
+        sort: "recent",
+        filter: "hideArchived",
+        status: "all",
+        columnWidth: 300,
+        rowHeight: 32,
+        colLimit: 0,
+        showOlder: true,
+        timeFormat: "relative",
+        hideScratch: true,
+        hidden: [],
+        order: [web, ci, notes, mobile, docs, api],
+        pinned: [web],
+        threadPins: [],
+      };
+
+      const params = new URLSearchParams(location.search);
+      const scheme = params.get("theme") === "dark" ? "dark" : "light";
+      if (params.get("view") === "list") {
+        prefs.view = "list";
+      }
+      const apiAdapter = {
+        id: "project-board",
+        apiVersion: 1,
+        hostTarget: "web",
+        locale: "zh-CN",
+        colorScheme: scheme,
+        signal: new AbortController().signal,
+        onLocaleChange: () => () => {},
+        onColorSchemeChange: () => () => {},
+        assets: { url: async () => "" },
+        storage: {
+          get: async () => ({ boardPrefs: JSON.stringify(prefs) }),
+          set: async (values) => values,
+          onChange: () => () => {},
+        },
+        backend: {
+          invoke: async (method) => {
+            if (method === "board.cachedSnapshot") return structuredClone(snapshot);
+            if (method === "board.snapshot") return structuredClone(snapshot);
+            if (method === "board.markSeen") return { ok: true };
+            if (method === "board.requestOpen") return { ok: true };
+            throw new Error(`unknown method ${method}`);
+          },
+        },
+        openThread: async () => {},
+      };
+
+      await mountBoard(document.getElementById("root"), apiAdapter);
+      document.documentElement.dataset.demoReady = "true";
+      window.__demoReady = true;
+    </script>
+  </body>
+</html>
