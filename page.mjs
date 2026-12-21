@@ -1541,6 +1541,25 @@ class ProjectBoard {
     if (!this.sessions.length) {
       return false;
     }
+    let changed = false;
+    // The host Thread tree is the current parent relation. A detached child is
+    // a root there even if its native metadata still carries an old parent.
+    for (const session of this.sessions) {
+      if (session.isGroup || session.groupMember) {
+        continue;
+      }
+      const id = this.sessionThreadId(session);
+      if (!id || !snapshot.nodes[id]) {
+        continue;
+      }
+      const parent = Object.hasOwn(snapshot.parents || {}, id)
+        ? snapshot.parents[id]
+        : "";
+      if ((session.parentThreadId || "") !== parent) {
+        session.parentThreadId = parent;
+        changed = true;
+      }
+    }
     const visibleSidebarIds = new Set();
     for (const row of document.querySelectorAll('[data-cx-region="sidebar"] [data-row-key]')) {
       const id = this.sessionIdFromRow(row);
@@ -1548,7 +1567,6 @@ class ProjectBoard {
         visibleSidebarIds.add(id);
       }
     }
-    let changed = false;
     for (const session of this.sessions) {
       const id = this.sessionThreadId(session);
       const node = id && snapshot.nodes[id];

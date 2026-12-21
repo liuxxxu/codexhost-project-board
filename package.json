@@ -1,6 +1,6 @@
 {
   "name": "codexhost-project-board",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Codex Host extension: horizontal project board for the sidebar thread list.",

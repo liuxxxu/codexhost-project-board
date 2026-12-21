@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "project-board",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": {
     "en": "Project Board",
     "zh-CN": "项目看板"

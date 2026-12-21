@@ -5091,6 +5091,50 @@ function treeApi(dom, snap, emitRef) {
   };
 }
 
+test("a detached child follows the host thread tree parent edge", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const snap = snapshot();
+  const parent = {
+    ...snap.sessions[0],
+    id: "codex:parent",
+    nativeId: "parent",
+    threadId: "parent",
+    hostThreadId: "host-parent",
+    title: "Parent thread",
+  };
+  const child = {
+    ...snap.sessions[0],
+    id: "codex:child",
+    nativeId: "child",
+    threadId: "child",
+    hostThreadId: "host-child",
+    title: "Child thread",
+    parentThreadId: "host-parent",
+  };
+  snap.sessions = [parent, child];
+  const emit = {};
+  const cleanup = await mountBoard(container, treeApi(dom, snap, emit));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(rowByTitle(container, "Child thread").closest(".pb-thread-children"));
+  const tree = {
+    nodes: {
+      "host-parent": { status: "idle", archived: false, updatedAtMs: 1 },
+      "host-child": { status: "idle", archived: false, updatedAtMs: 1 },
+    },
+    parents: { "host-child": "host-parent" },
+  };
+  emit.listener(tree);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.ok(rowByTitle(container, "Child thread").closest(".pb-thread-children"));
+  emit.listener({ ...tree, parents: {} });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(rowByTitle(container, "Child thread").closest(".pb-thread-children"), null);
+  cleanup();
+  dom.window.close();
+});
+
 test("a completion seen before a reload still marks a collapsed session unread", async () => {
   const dom = createWorld();
   const first = document.createElement("div");

@@ -135,4 +135,4 @@ zip -r -FS dist/project-board.zip \
 unzip -t dist/project-board.zip
 ```
 
-测试记录：`backend 37/37`、`board 32/32`、`native 38/38`、`web 94/94` 通过（共 201）。
+测试记录：`backend 37/37`、`board 32/32`、`native 38/38`、`web 95/95` 通过（共 202）。
