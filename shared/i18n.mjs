@@ -244,12 +244,17 @@ const EXTRA = {
     truncated: "数据已截断",
     truncatedHint: "部分会话或元数据因超出大小/时间预算未显示，可稍后刷新看板。",
     incompleteSources: "未完成的来源",
+    sourceRowLimit: (count) => `索引查询上限 ${count} 条`,
     attentionHint: "有会话正在等待你的批准、回答或计划确认。",
     openUnavailable: "宿主没有可打开的会话 ID；请刷新看板后重试。",
     nativeMenuUnavailable: "侧栏中没有该会话，无法打开应用内菜单；请先在侧栏显示它。",
     groupMemberMenuUnavailable:
       "该成员在侧栏没有独立会话行（群聊里新建的成员默认隐藏）；请在侧栏群聊中操作，或在看板本地置顶。",
     newSessionUnavailable: "没有找到该工作区的侧栏入口，无法新建会话。",
+    mobileDisabled: "项目看板未在移动端启用。可在插件设置中开启。",
+    mobileLoadFailed: "项目看板加载失败。",
+    mobileSettingsFailed: "无法读取插件设置，请稍后重试。",
+    retry: "重试",
   },
   en: {
     popViewTitle: "View options",
@@ -355,6 +360,7 @@ const EXTRA = {
     truncatedHint:
       "Some sessions or metadata were omitted because the size/time budget was exceeded; refresh the board later.",
     incompleteSources: "Unfinished sources",
+    sourceRowLimit: (count) => `index query limit of ${count} rows`,
     attentionHint: "A session is waiting for your approval, answer, or plan confirmation.",
     openUnavailable: "The host returned no openable session ID; refresh the board and try again.",
     nativeMenuUnavailable:
@@ -363,6 +369,11 @@ const EXTRA = {
       "This member has no standalone sidebar row (members created inside a group are hidden by default); use the sidebar group or pin locally.",
     newSessionUnavailable:
       "No sidebar entry was found for this workspace, so a session cannot be started.",
+    mobileDisabled:
+      "Project Board is disabled on mobile. Enable it in extension settings.",
+    mobileLoadFailed: "Project Board failed to load.",
+    mobileSettingsFailed: "Could not read extension settings. Please try again.",
+    retry: "Retry",
   },
 };
 

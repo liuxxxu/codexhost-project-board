@@ -5,6 +5,8 @@
 
 import { mountBoard } from "../page.mjs";
 import { concealSidebar, revealSidebar } from "../shared/native.mjs";
+import { isMobileDevice, watchMobileEnabled } from "../shared/mobile.mjs";
+import { extendedMessages } from "../shared/i18n.mjs";
 
 const SIDEBAR_ICON =
   "data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%221.35%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Crect x=%221.4%22 y=%222.4%22 width=%223.6%22 height=%2211.2%22 rx=%221%22/%3E%3Crect x=%226.2%22 y=%222.4%22 width=%223.6%22 height=%228%22 rx=%221%22/%3E%3Crect x=%2211%22 y=%222.4%22 width=%223.6%22 height=%229.6%22 rx=%221%22/%3E%3C/svg%3E";
@@ -486,6 +488,158 @@ function mountFloatingStatus(api) {
 }
 
 export async function activate(api) {
+  if (!isMobileDevice()) {
+    return activateBoard(api);
+  }
+  let disposeBoard = null;
+  let errorNode = null;
+  let stopWatch = null;
+  let disposed = false;
+  const clearError = () => {
+    errorNode?.remove();
+    errorNode = null;
+  };
+  const showError = (kind, retry) => {
+    clearError();
+    if (typeof document === "undefined" || !document.body) {
+      return;
+    }
+    const messages = extendedMessages(api.locale || detectLocale(document));
+    const node = document.createElement("div");
+    node.className = "pb-mobile-disabled pb-mobile-error";
+    node.setAttribute("role", "status");
+    node.setAttribute("aria-live", "polite");
+    node.textContent = `${
+      kind === "settings" ? messages.mobileSettingsFailed : messages.mobileLoadFailed
+    } `;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "pb-mobile-retry";
+    button.textContent = messages.retry;
+    button.addEventListener("click", retry);
+    node.append(button);
+    document.body.append(node);
+    errorNode = node;
+  };
+  const disposeActive = () => {
+    const dispose = disposeBoard;
+    disposeBoard = null;
+    if (!dispose) {
+      return;
+    }
+    try {
+      dispose();
+    } catch {
+      // Each tracked disposer already guards its own errors.
+    }
+  };
+  const apply = (enabled, unavailable) => {
+    if (disposed || api.signal.aborted) {
+      return;
+    }
+    if (unavailable) {
+      disposeActive();
+      showError("settings", () => {
+        if (disposed || api.signal.aborted) {
+          return;
+        }
+        stopWatch?.();
+        stopWatch = null;
+        void beginWatch();
+      });
+      return;
+    }
+    if (enabled === Boolean(disposeBoard)) {
+      if (enabled) {
+        clearError();
+      }
+      return;
+    }
+    if (!enabled) {
+      clearError();
+      disposeActive();
+      return;
+    }
+    clearError();
+    const controller = new window.AbortController();
+    const disposers = [];
+    let released = false;
+    const dispose = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort failures while tearing down.
+      }
+      for (const release of disposers.splice(0).reverse()) {
+        try {
+          release();
+        } catch {
+          // One failing disposer must not block the rest of cleanup.
+        }
+      }
+    };
+    disposeBoard = dispose;
+    const track = (release) => {
+      if (released) {
+        try {
+          release();
+        } catch {
+          // Already released; ignore late cleanup failures.
+        }
+        return;
+      }
+      disposers.push(release);
+    };
+    let result;
+    try {
+      result = activateBoard({ ...api, signal: controller.signal, track });
+    } catch (error) {
+      result = Promise.reject(error);
+    }
+    Promise.resolve(result).catch(() => {
+      if (disposed || controller.signal.aborted || api.signal.aborted) {
+        return;
+      }
+      dispose();
+      if (disposeBoard === dispose) {
+        disposeBoard = null;
+      }
+      showError("error", () => apply(true));
+    });
+  };
+  const beginWatch = async () => {
+    const stop = await watchMobileEnabled(api.storage, api.signal, apply);
+    if (disposed || api.signal.aborted) {
+      stop();
+      return;
+    }
+    stopWatch = stop;
+  };
+  await beginWatch();
+  if (disposed) {
+    return;
+  }
+  if (api.signal.aborted) {
+    stopWatch?.();
+    stopWatch = null;
+    disposeActive();
+    clearError();
+    return;
+  }
+  api.track(() => {
+    disposed = true;
+    stopWatch?.();
+    stopWatch = null;
+    disposeActive();
+    clearError();
+  });
+}
+
+async function activateBoard(api) {
   const clientId = (() => {
     try {
       return globalThis.crypto.randomUUID();

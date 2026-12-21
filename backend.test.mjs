@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { chmod, mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,8 @@ import { DatabaseSync } from "node:sqlite";
 import { activate } from "./backend.mjs";
 import { adapters, discoverAll, probe } from "./shared/discover/index.mjs";
 import { hostAdapter } from "./shared/discover/host.mjs";
+import { readBoardSnapshot } from "./shared/snapshot.mjs";
+import { compressSnapshot, encodeSnapshot } from "./snapshot-transport.mjs";
 
 process.env.CODEXHOST_EXTENSION_TEST = "1";
 
@@ -52,6 +55,22 @@ async function withTempHome(fn) {
     }
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+function snapshotTestBackend(handlers) {
+  return {
+    async invoke(method, params) {
+      const value = await handlers.get(method)(params);
+      const bytes = Buffer.byteLength(JSON.stringify({ id: 123, ok: true, value }));
+      assert.ok(bytes <= 2 * 1024 * 1024, `${method} reply is ${bytes} bytes`);
+      return value;
+    },
+  };
+}
+
+async function readSnapshot(handlers) {
+  const backend = snapshotTestBackend(handlers);
+  return readBoardSnapshot(backend, await backend.invoke("board.snapshot"));
 }
 
 function assertNoOrphans(sessions) {
@@ -1240,7 +1259,7 @@ fi
   }
 });
 
-test("fitSnapshot preserves active and pinned sessions and keeps meta under budget", async () => {
+test("snapshot chunks keep all sessions, including running and pinned rows", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "project-board-priority-"));
   const previousHome = process.env.HOME;
   const previousCodexHome = process.env.CODEX_HOME;
@@ -1262,14 +1281,14 @@ test("fitSnapshot preserves active and pinned sessions and keeps meta under budg
       );
       db.exec("BEGIN");
       const insert = db.prepare("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)");
-      for (let index = 0; index < 1400; index += 1) {
+      for (let index = 0; index < 2240; index += 1) {
         insert.run(
           `s${index}`,
           "p",
           10,
           index <= 1 ? 1 : 1000 + index,
           "cli",
-          longCwd,
+          index < 1942 ? longCwd : "/demo/other",
           `Title ${index}`,
           0,
           null,
@@ -1310,14 +1329,40 @@ test("fitSnapshot preserves active and pinned sessions and keeps meta under budg
         }),
       },
     });
-    const snapshot = await handlers.get("board.snapshot")();
-    assert.equal(snapshot.meta.truncated, true);
-    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 2 * 1024 * 1024);
+    const backend = snapshotTestBackend(handlers);
+    const head = await backend.invoke("board.snapshot");
+    assert.ok(head.chunkCount > 1);
+    const snapshot = await readBoardSnapshot(backend, head);
+    const compressed = await backend.invoke("board.cachedSnapshot", { encoding: "gzip" });
+    assert.equal(compressed.encoding, "gzip-base64");
+    assert.ok(Buffer.byteLength(JSON.stringify(compressed)) < 200 * 1024);
+    assert.deepEqual(await readBoardSnapshot(backend, compressed), snapshot);
+    assert.equal(snapshot.meta.truncated, false);
+    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) > 1800 * 1024);
     const ids = new Set(snapshot.sessions.map((item) => item.nativeId));
-    assert.ok(snapshot.sessions.length < 1400);
+    assert.equal(snapshot.sessions.length, 2240);
+    assert.equal(snapshot.sessions.filter((row) => row.cwd === longCwd).length, 1942);
     assert.ok(ids.has("s0"), "pinned session is preserved");
     assert.ok(ids.has("s1"), "running session is preserved");
-    assert.ok(ids.has("s1399"), "newest inactive session stays before older ones");
+    assert.ok(ids.has("s2239"), "newest inactive session is present");
+    assert.deepEqual(await backend.invoke("board.cachedSnapshot"), head);
+    const second = await backend.invoke("board.snapshot");
+    assert.notEqual(second.snapshotId, head.snapshotId);
+    assert.deepEqual(await readBoardSnapshot(backend, head), snapshot);
+    const latest = await backend.invoke("board.snapshot");
+    assert.equal(
+      typeof (await backend.invoke("board.snapshotChunk", { snapshotId: head.snapshotId, index: 1 })),
+      "string",
+    );
+    assert.deepEqual(await readBoardSnapshot(backend, head), snapshot);
+    const fourth = await backend.invoke("board.snapshot");
+    const fifth = await backend.invoke("board.snapshot");
+    assert.notEqual(fourth.snapshotId, fifth.snapshotId);
+    assert.equal(await backend.invoke("board.snapshotChunk", { snapshotId: head.snapshotId, index: 1 }), null);
+    assert.deepEqual(
+      await readBoardSnapshot(backend, head),
+      await readBoardSnapshot(backend, fifth),
+    );
   } finally {
     process.env.HOME = previousHome;
     if (previousCodexHome === undefined) {
@@ -1334,7 +1379,36 @@ test("fitSnapshot preserves active and pinned sessions and keeps meta under budg
   }
 });
 
-test("fitSnapshot trims oversized workspace metadata below the IPC limit", async () => {
+test("snapshot reports when the Codex SQLite source hits its row limit", async () => {
+  await withTempHome(async ({ dir, home }) => {
+    const db = new DatabaseSync(path.join(home, ".codex", "state_5.sqlite"));
+    try {
+      db.exec(`
+        CREATE TABLE threads (id TEXT, updated_at INTEGER, title TEXT, has_user_event INTEGER);
+        WITH RECURSIVE sequence(n) AS (
+          SELECT 1 UNION ALL SELECT n + 1 FROM sequence WHERE n < 5001
+        )
+        INSERT INTO threads SELECT 'thread-' || n, n, 'Session ' || n, 1 FROM sequence;
+      `);
+    } finally {
+      db.close();
+    }
+    const handlers = new Map();
+    await activate({
+      dataDir: path.join(dir, "host-extension-data", "project-board"),
+      readSettings: async () => ({ sources: "codex" }),
+      handle: (name, fn) => handlers.set(name, fn),
+    });
+    const board = await readSnapshot(handlers);
+    assert.equal(board.sessions.length, 5000);
+    assert.equal(board.meta.truncated, false);
+    assert.deepEqual(board.meta.incompleteSources, ["codex"]);
+    assert.equal(board.meta.adapters.find((source) => source.limited)?.limit, 5000);
+    assert.equal(board.sessions.some((row) => row.nativeId === "thread-1"), false);
+  });
+});
+
+test("snapshot preserves oversized workspace metadata", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "project-board-meta-"));
   const previousHome = process.env.HOME;
   const previousCodexHome = process.env.CODEX_HOME;
@@ -1366,10 +1440,12 @@ test("fitSnapshot trims oversized workspace metadata below the IPC limit", async
       readSettings: async () => ({ sources: "codex" }),
       handle: (name, fn) => handlers.set(name, fn),
     });
-    const snapshot = await handlers.get("board.snapshot")();
-    assert.equal(snapshot.meta.truncated, true);
-    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 2 * 1024 * 1024);
-    assert.ok((snapshot.meta.workspaces || []).every((item) => item.sessionIds.length <= 200));
+    const snapshot = await readSnapshot(handlers);
+    assert.equal(snapshot.meta.truncated, false);
+    assert.equal(snapshot.meta.workspaces.length, items.length);
+    for (const item of snapshot.meta.workspaces) {
+      assert.deepEqual(item.sessionIds, sessionIds);
+    }
   } finally {
     process.env.HOME = previousHome;
     if (previousCodexHome === undefined) {
@@ -1386,7 +1462,7 @@ test("fitSnapshot trims oversized workspace metadata below the IPC limit", async
   }
 });
 
-test("fitSnapshot marks truncation when only icons are dropped", async () => {
+test("snapshot chunks keep icons while session volume grows", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "project-board-icons-only-"));
   const previousHome = process.env.HOME;
   const previousCodexHome = process.env.CODEX_HOME;
@@ -1431,13 +1507,13 @@ test("fitSnapshot marks truncation when only icons are dropped", async () => {
         }),
       },
     });
-    const snapshot = await handlers.get("board.snapshot")();
+    const snapshot = await readSnapshot(handlers);
     assert.equal(snapshot.sessions.length, 800);
-    assert.equal(snapshot.meta.truncated, true);
-    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 2 * 1024 * 1024);
+    assert.equal(snapshot.meta.truncated, false);
+    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) > 1800 * 1024);
     assert.ok(
-      Object.values(snapshot.meta.harnessIcons).every(
-        (item) => !Object.prototype.hasOwnProperty.call(item, "icon"),
+      Object.values(snapshot.meta.harnessIcons).some(
+        (item) => typeof item.icon === "string",
       ),
     );
   } finally {
@@ -1456,7 +1532,7 @@ test("fitSnapshot marks truncation when only icons are dropped", async () => {
   }
 });
 
-test("fitSnapshot drops aliased descendants with their parent and keeps no orphans", async () => {
+test("snapshot chunks preserve aliased descendants and parents", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "project-board-aliases-"));
   const previousHome = process.env.HOME;
   const previousCodexHome = process.env.CODEX_HOME;
@@ -1544,12 +1620,12 @@ test("fitSnapshot drops aliased descendants with their parent and keeps no orpha
       readSettings: async () => ({ sources: "codex" }),
       handle: (name, fn) => handlers.set(name, fn),
     });
-    const snapshot = await handlers.get("board.snapshot")();
-    assert.equal(snapshot.meta.truncated, true);
-    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 2 * 1024 * 1024);
+    const snapshot = await readSnapshot(handlers);
+    assert.equal(snapshot.meta.truncated, false);
+    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) > 1800 * 1024);
     const ids = new Set(snapshot.sessions.map((item) => item.nativeId));
-    assert.equal(ids.has("parent-native"), false);
-    assert.equal(ids.has("child-native"), false);
+    assert.equal(ids.has("parent-native"), true);
+    assert.equal(ids.has("child-native"), true);
     assertNoOrphans(snapshot.sessions);
   } finally {
     process.env.HOME = previousHome;
@@ -1567,7 +1643,7 @@ test("fitSnapshot drops aliased descendants with their parent and keeps no orpha
   }
 });
 
-test("fitSnapshot fallback drops keep-set descendants together without orphans", async () => {
+test("snapshot chunks preserve all pinned parent and child sessions", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "project-board-keep-overflow-"));
   const previousHome = process.env.HOME;
   const previousCodexHome = process.env.CODEX_HOME;
@@ -1666,13 +1742,13 @@ test("fitSnapshot fallback drops keep-set descendants together without orphans",
       readSettings: async () => ({ sources: "codex" }),
       handle: (name, fn) => handlers.set(name, fn),
     });
-    const snapshot = await handlers.get("board.snapshot")();
-    assert.equal(snapshot.meta.truncated, true);
-    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 2 * 1024 * 1024);
+    const snapshot = await readSnapshot(handlers);
+    assert.equal(snapshot.meta.truncated, false);
+    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) > 1800 * 1024);
     const remaining = new Set(snapshot.sessions.map((item) => item.nativeId));
-    assert.equal(remaining.has("parent-native"), false);
-    assert.equal(remaining.has("child-native"), false);
-    assert.ok(snapshot.sessions.length < 1200);
+    assert.equal(remaining.has("parent-native"), true);
+    assert.equal(remaining.has("child-native"), true);
+    assert.equal(snapshot.sessions.length, ids.length);
     assertNoOrphans(snapshot.sessions);
   } finally {
     process.env.HOME = previousHome;
@@ -2021,7 +2097,7 @@ test("native desktop projects supply workspaces and fall back to legacy JSON sta
   });
 });
 
-test("group metadata is sanitized and contributes member role avatars", async () => {
+test("group metadata keeps member identities while sanitizing display fields", async () => {
   await withTempHome(async ({ dir }) => {
     const groupsDir = path.join(dir, "mapping-store", "groups");
     await mkdir(groupsDir, { recursive: true });
@@ -2053,16 +2129,16 @@ test("group metadata is sanitized and contributes member role avatars", async ()
       readSettings: async () => ({ sources: "codex" }),
       handle: (name, fn) => handlers.set(name, fn),
     });
-    const snapshot = await handlers.get("board.snapshot")();
+    const snapshot = await readSnapshot(handlers);
     const group = snapshot.meta.groups[0];
     assert.ok(group);
     assert.equal(group.avatar, "builtin:studio-core-dev");
-    assert.ok(group.roomId.length <= 256);
+    assert.equal(group.roomId, "r".repeat(300));
     assert.ok(group.title.length <= 120);
     assert.ok(group.defaultCwd.length <= 2048);
-    assert.equal(group.members.length, 100);
+    assert.equal(group.members.length, members.length);
+    assert.deepEqual(group.members.map((member) => member.threadId), members.map((member) => member.threadId));
     for (const member of group.members) {
-      assert.ok(member.threadId.length <= 256);
       assert.ok(member.displayName.length <= 120);
       assert.ok(member.status.length <= 32);
       assert.ok(member.roleSnapshot.slug.length <= 80);
@@ -2074,7 +2150,7 @@ test("group metadata is sanitized and contributes member role avatars", async ()
   });
 });
 
-test("group metadata is pruned with the rest of the snapshot metadata", async () => {
+test("snapshot chunks preserve all groups and members", async () => {
   await withTempHome(async ({ dir }) => {
     const groupsDir = path.join(dir, "mapping-store", "groups");
     await mkdir(groupsDir, { recursive: true });
@@ -2105,12 +2181,12 @@ test("group metadata is pruned with the rest of the snapshot metadata", async ()
       readSettings: async () => ({ sources: "codex" }),
       handle: (name, fn) => handlers.set(name, fn),
     });
-    const snapshot = await handlers.get("board.snapshot")();
-    assert.equal(snapshot.meta.truncated, true);
-    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 2 * 1024 * 1024);
-    assert.ok((snapshot.meta.groups || []).length < 200);
+    const snapshot = await readSnapshot(handlers);
+    assert.equal(snapshot.meta.truncated, false);
+    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) > 1800 * 1024);
+    assert.equal(snapshot.meta.groups.length, 200);
     for (const group of snapshot.meta.groups || []) {
-      assert.ok(group.members.length <= 50);
+      assert.equal(group.members.length, 100);
     }
   });
 });
@@ -2189,4 +2265,32 @@ test("board summary flags unavailable activity instead of reporting zero counts"
       unavailable: true,
     });
   });
+});
+
+test("snapshot text and compressed chunks preserve Unicode and large payloads", async () => {
+  const snapshot = { value: "a" + "😀".repeat(700000) };
+  const encoded = encodeSnapshot(snapshot);
+  assert.ok(encoded.chunks.length > 1);
+  for (const chunk of encoded.chunks) {
+    const last = chunk.charCodeAt(chunk.length - 1);
+    const first = chunk.charCodeAt(0);
+    assert.equal(last >= 0xd800 && last <= 0xdbff, false);
+    assert.equal(first >= 0xdc00 && first <= 0xdfff, false);
+  }
+  assert.equal(encoded.chunks.join(""), JSON.stringify(snapshot));
+  const large = {
+    sessions: [{ id: "large", title: randomBytes(2 * 1024 * 1024).toString("base64") }],
+    meta: { workspaces: [{ path: "/demo", title: "项目 😀", sessionIds: ["large"] }] },
+  };
+  const compressed = compressSnapshot(encodeSnapshot(large));
+  assert.equal(compressed.head.encoding, "gzip-base64");
+  assert.ok(compressed.chunks.length > 1);
+  const handlers = new Map([
+    ["board.snapshotChunk", ({ index }) => compressed.chunks[index]],
+  ]);
+  const backend = snapshotTestBackend(handlers);
+  for (const chunk of [compressed.head, ...compressed.chunks]) {
+    assert.ok(Buffer.byteLength(JSON.stringify({ id: 1, ok: true, value: chunk })) < 2 * 1024 * 1024);
+  }
+  assert.deepEqual(await readBoardSnapshot(backend, compressed.head), large);
 });

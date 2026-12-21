@@ -152,7 +152,20 @@ test("session type filters keep groups, members and regular sessions distinct", 
       rows,
       { statuses: ["running"], onlyGroups: true, filter: "hideArchived" },
     ).map((row) => row.id),
-    ["group:room", "session:member"],
+    ["group:room"],
+  );
+  rows[3].state = "running";
+  assert.deepEqual(
+    filterSessions(
+      rows,
+      {
+        statuses: ["running"],
+        onlyPinned: true,
+        onlyGroups: true,
+        filter: "hideArchived",
+      },
+    ).map((row) => row.id),
+    ["group:room", "session:pinned"],
   );
 });
 
@@ -937,7 +950,33 @@ test("hidden projects use the effective workspace key and status filters use sub
   assert.equal(filtered[0].sections[0].rows[0].id, parent.id);
 
   const searched = groupSessions([parent, unreadChild], {}, "Parent", now);
-  assert.equal(searched[0].sections[0].id, "today");
+  assert.equal(searched[0].sections[0].id, "unread");
+  assert.equal(searched[0].sections[0].rows[0].children[0].id, unreadChild.id);
+});
+
+test("search and status filters retain the complete matching conversation tree", () => {
+  const base = { cwd: "/demo", state: "idle", updatedAtMs: Date.now() };
+  const rows = [
+    { ...base, id: "group:room", title: "Room", isGroup: true },
+    { ...base, id: "member", hostThreadId: "member", title: "Member", parentThreadId: "group:room", groupMember: true },
+    { ...base, id: "child", hostThreadId: "child", title: "Needle", parentThreadId: "member", state: "running" },
+    { ...base, id: "other", title: "Other", parentThreadId: "member" },
+    { ...base, id: "unrelated", title: "Unrelated" },
+  ];
+  for (const [settings, query] of [
+    [{}, "Member"],
+    [{}, "Needle"],
+    [{ activityOnly: true }, ""],
+    [{ status: "running" }, ""],
+    [{ statuses: ["running"] }, ""],
+  ]) {
+    const columns = groupSessions(rows, settings, query);
+    const parent = columns.flatMap((column) => column.sections.flatMap((section) => section.rows))[0];
+    assert.equal(parent.id, "group:room");
+    assert.equal(parent.children[0].id, "member");
+    assert.deepEqual(parent.children[0].children.map((child) => child.id).sort(), ["child", "other"]);
+    assert.equal(columns[0].total, 4);
+  }
 });
 
 test("section labels use the effective update date and windows scratch paths are hidden", () => {
@@ -1415,4 +1454,44 @@ test("onlyGroups keeps delegated descendants of group members", () => {
     now,
   );
   assert.equal(regular.length, 0);
+});
+
+test("activity-only filtering ignores session-type filters", () => {
+  const now = new Date(2026, 5, 15, 12).getTime();
+  const rows = [
+    {
+      id: "idle",
+      harnessId: "codex",
+      cwd: "/a",
+      title: "Idle",
+      state: "idle",
+      unread: false,
+      updatedAtMs: now,
+    },
+    {
+      id: "run",
+      harnessId: "codex",
+      cwd: "/a",
+      title: "Running",
+      state: "running",
+      unread: false,
+      updatedAtMs: now,
+    },
+  ];
+  const settings = {
+    activityOnly: true,
+    onlyRegular: true,
+  };
+  assert.deepEqual(
+    filterSessions(rows, settings).map((row) => row.id),
+    ["run"],
+  );
+  assert.deepEqual(
+    filterSessions(rows, { activityOnly: true, onlyPinned: true }).map((row) => row.id),
+    ["run"],
+  );
+  assert.deepEqual(
+    filterSessions(rows, { onlyRegular: true }).map((row) => row.id),
+    ["idle", "run"],
+  );
 });

@@ -22,6 +22,7 @@ const THREAD_COLUMNS = [
   "has_user_event",
 ];
 let resolvedSqliteCli = "";
+const SQLITE_ROW_LIMIT = 5000;
 
 export const codexAdapter = {
   id: "codex",
@@ -59,6 +60,7 @@ export const codexAdapter = {
       root,
       count: records.size,
       backend: status ? "sqlite" : "jsonl",
+      ...(status?.limited ? { limited: true, limit: SQLITE_ROW_LIMIT } : {}),
     });
     return [...records.values()];
   },
@@ -257,7 +259,7 @@ async function querySqliteInWorker(database, timeoutMs = 2000) {
     };
     try {
       worker = new Worker(new URL("./codex-sqlite-worker.mjs", import.meta.url), {
-        workerData: { database },
+        workerData: { database, rowLimit: SQLITE_ROW_LIMIT },
         resourceLimits: { maxOldGenerationSizeMb: 64 },
       });
     } catch {
@@ -293,10 +295,16 @@ async function readSqliteWithNode(database, records) {
   if (!result || !result.ok) {
     return false;
   }
-  applySqliteThreadRows(result.threads, records);
-  applySqliteRoleRows(result.roles, records);
-  applySqliteEdgeRows(result.edges, records);
-  return true;
+  return applySqliteRows(result, records);
+}
+
+function applySqliteRows({ threads, roles, edges }, records) {
+  applySqliteThreadRows(threads.slice(0, SQLITE_ROW_LIMIT), records);
+  applySqliteRoleRows(roles.slice(0, SQLITE_ROW_LIMIT), records);
+  applySqliteEdgeRows(edges.slice(0, SQLITE_ROW_LIMIT), records);
+  return {
+    limited: [threads, roles, edges].some((rows) => rows.length > SQLITE_ROW_LIMIT),
+  };
 }
 
 function sqliteCliCandidates() {
@@ -364,16 +372,18 @@ async function readSqliteWithCli(database, records) {
   const order = columns.has("updated_at") ? " ORDER BY updated_at DESC" : "";
   const rowsRaw = await runSqliteCli(
     database,
-    `SELECT ${selected.map((name) => `"${name}"`).join(", ")} FROM threads${order} LIMIT 5000`,
+    `SELECT ${selected.map((name) => `"${name}"`).join(", ")} FROM threads${order} LIMIT ${SQLITE_ROW_LIMIT + 1}`,
   );
   if (rowsRaw === null) {
     return false;
   }
+  let threads;
   try {
-    applySqliteThreadRows(JSON.parse(rowsRaw || "[]"), records);
+    threads = JSON.parse(rowsRaw || "[]");
   } catch {
     return false;
   }
+  let roles = [];
   const roleColumns = ["id", "agent_nickname", "agent_role"].filter((name) =>
     name === "id" ? columns.has("id") : columns.has(name),
   );
@@ -387,28 +397,29 @@ async function readSqliteWithCli(database, records) {
         columns.has("agent_role") ? "(agent_role IS NOT NULL AND agent_role <> '')" : "",
       ]
         .filter(Boolean)
-        .join(" OR ")} LIMIT 5000`,
+        .join(" OR ")} LIMIT ${SQLITE_ROW_LIMIT + 1}`,
     );
     if (rolesRaw !== null) {
       try {
-        applySqliteRoleRows(JSON.parse(rolesRaw || "[]"), records);
+        roles = JSON.parse(rolesRaw || "[]");
       } catch {
         // Ignore unparseable optional metadata.
       }
     }
   }
+  let edges = [];
   const edgesRaw = await runSqliteCli(
     database,
-    "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges LIMIT 5000",
+    `SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges LIMIT ${SQLITE_ROW_LIMIT + 1}`,
   );
   if (edgesRaw !== null) {
     try {
-      applySqliteEdgeRows(JSON.parse(edgesRaw || "[]"), records);
+      edges = JSON.parse(edgesRaw || "[]");
     } catch {
       // Older Codex state schemas have no spawn-edge table.
     }
   }
-  return true;
+  return applySqliteRows({ threads, roles, edges }, records);
 }
 
 async function readSqlite(root, records) {
@@ -422,8 +433,8 @@ async function readSqlite(root, records) {
     return false;
   }
   const withNode = await readSqliteWithNode(database, records);
-  if (withNode === true) {
-    return true;
+  if (withNode) {
+    return withNode;
   }
   return readSqliteWithCli(database, records);
 }

@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-const require = createRequire(new URL("../../package.json", import.meta.url));
+const require = createRequire(new URL("../../../../package.json", import.meta.url));
 const { chromium } = require("playwright");
 
 const base =

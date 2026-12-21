@@ -13,9 +13,9 @@ zip -r -q -X dist/project-board.zip \
   docs/icon.png docs/page.png docs/page-dark.png docs/view-options.png \
   docs/list-view.png docs/project-panel.png docs/harness docs/role-avatars
 unzip -t dist/project-board.zip
-gh release create v1.0.1 dist/project-board.zip \
+gh release create v1.1.0 dist/project-board.zip \
   --repo liuxxxu/codexhost-project-board \
-  --title "Project Board 1.0.1" \
+  --title "Project Board 1.1.0" \
   --notes "CodexHost Project Board extension."
 ```
 

@@ -41,12 +41,35 @@ export function workspaceFor(cwd, workspaces = []) {
   return workspaces.find((item) => sameWorkspacePath(item?.path, key));
 }
 
-export function workspaceForSession(session, workspaces = []) {
+export function indexWorkspaceMemberships(workspaces) {
+  const bySession = new Map();
+  for (const [rank, workspace] of workspaces.entries()) {
+    const entry = { workspace, rank };
+    for (const id of Array.isArray(workspace?.sessionIds) ? workspace.sessionIds : []) {
+      if (!bySession.has(id)) {
+        bySession.set(id, entry);
+      }
+    }
+  }
+  return bySession;
+}
+
+export function workspaceForSession(session, workspaces = [], memberships) {
   const ids = [session?.nativeId, session?.hostThreadId, session?.threadId].filter(
     (id) => typeof id === "string" && id.length > 0,
   );
   if (!ids.length) {
     return undefined;
+  }
+  if (memberships) {
+    let first;
+    for (const id of ids) {
+      const entry = memberships.get(id);
+      if (entry && (!first || entry.rank < first.rank)) {
+        first = entry;
+      }
+    }
+    return first?.workspace;
   }
   return workspaces.find(
     (item) => Array.isArray(item?.sessionIds) && item.sessionIds.some((id) => ids.includes(id)),
@@ -393,6 +416,7 @@ function nestColumnChildren(columns, settings, now, threadPins) {
     }
   }
   const nested = new Set();
+  const childKeys = new Map();
   for (const column of columns) {
     for (const section of column.sections) {
       for (const row of section.rows) {
@@ -403,9 +427,12 @@ function nestColumnChildren(columns, settings, now, threadPins) {
         }
         if (!parent.children) {
           parent.children = [];
+          childKeys.set(parent, new Set());
         }
         const childKey = row.hostThreadId || row.id;
-        if (!parent.children.some((item) => (item.hostThreadId || item.id) === childKey)) {
+        const keys = childKeys.get(parent);
+        if (!keys.has(childKey)) {
+          keys.add(childKey);
           parent.children.push(row);
         }
         nested.add(row.id);
@@ -490,13 +517,13 @@ function nestColumnChildren(columns, settings, now, threadPins) {
   }
 }
 
-export function effectiveProjectKey(session, workspaces = []) {
-  const membership = workspaceForSession(session, workspaces);
+export function effectiveProjectKey(session, workspaces = [], memberships) {
   const groupCwd = typeof session?.groupCwd === "string" ? session.groupCwd : "";
   const groupCwdValid =
     groupCwd &&
     (session.scratchGroupCwd || !workspaces.length || Boolean(workspaceFor(groupCwd, workspaces)));
-  return (groupCwdValid ? groupCwd : "") || membership?.path || session?.cwd || "";
+  return (groupCwdValid ? groupCwd : "") ||
+    workspaceForSession(session, workspaces, memberships)?.path || session?.cwd || "";
 }
 
 export function projectKeyFor(session, settings = {}) {
@@ -504,19 +531,21 @@ export function projectKeyFor(session, settings = {}) {
     return "*";
   }
   const workspaces = settings.workspaces || [];
-  const cwd = effectiveProjectKey(session, workspaces);
+  const cwd = effectiveProjectKey(session, workspaces, settings.workspaceMemberships);
   if (settings.defaultWorkspace !== false && isProjectlessCwd(cwd, settings.projectlessRoot)) {
     return DEFAULT_WORKSPACE_KEY;
   }
   return cwd;
 }
 
-export function isProjectHidden(session, settings = {}) {
+export function isProjectHidden(session, settings = {}, projectPath) {
   const hidden = settings.hidden || [];
   if (!hidden.length) {
     return false;
   }
-  const cwd = effectiveProjectKey(session, settings.workspaces || []);
+  const cwd = projectPath ?? effectiveProjectKey(
+    session, settings.workspaces, settings.workspaceMemberships,
+  );
   const key =
     settings.defaultWorkspace !== false && isProjectlessCwd(cwd, settings.projectlessRoot)
       ? DEFAULT_WORKSPACE_KEY
@@ -529,6 +558,18 @@ export function isProjectHidden(session, settings = {}) {
 
 export function filterSessions(sessions, settings, query = "") {
   const search = query.trim().toLocaleLowerCase();
+  const workspaces = settings.workspaces || [];
+  const memberships = settings.workspaceMemberships || indexWorkspaceMemberships(workspaces);
+  const statuses = Array.isArray(settings.statuses) && settings.statuses.length
+    ? settings.statuses
+    : settings.status && settings.status !== "all"
+      ? [settings.status]
+      : [];
+  const activityOnly = settings.activityOnly === true || statuses.includes("activity");
+  const explicitStatuses = statuses.filter((status) => status !== "activity");
+  const threadPins = new Set(settings.threadPins || []);
+  const typeFilter =
+    !activityOnly && Boolean(settings.onlyPinned || settings.onlyGroups || settings.onlyRegular);
   const byAlias = indexSessionsByAlias(sessions);
   const groupTreeCache = new Map();
   const inGroupTree = (session, depth = 0) => {
@@ -551,10 +592,10 @@ export function filterSessions(sessions, settings, query = "") {
   return sessions.filter((session) => {
     const state = session.subtreeState || stateFor(session);
     const active = state === "running" || state === "waiting";
-    if (isProjectHidden(session, settings)) {
+    const projectPath = effectiveProjectKey(session, workspaces, memberships);
+    if (isProjectHidden(session, settings, projectPath)) {
       return false;
     }
-    const projectPath = effectiveProjectKey(session, settings.workspaces || []);
     const projectlessShown =
       settings.defaultWorkspace !== false &&
       isProjectlessCwd(projectPath, settings.projectlessRoot);
@@ -572,13 +613,6 @@ export function filterSessions(sessions, settings, query = "") {
     if (settings.filter === "onlyArchived" && !session.archived) {
       return false;
     }
-    const statuses = Array.isArray(settings.statuses) && settings.statuses.length
-      ? settings.statuses
-      : settings.status && settings.status !== "all"
-        ? [settings.status]
-        : [];
-    const activityOnly = settings.activityOnly === true || statuses.includes("activity");
-    const explicitStatuses = statuses.filter((status) => status !== "activity");
     const statusMatch =
       (activityOnly && (state === "running" || state === "waiting" || state === "unread")) ||
       explicitStatuses.some((status) => {
@@ -588,11 +622,8 @@ export function filterSessions(sessions, settings, query = "") {
         return state === status;
       });
     const pinKey = session.sourceId || session.id;
-    const pinned = session.hostPinned === true || (settings.threadPins || []).includes(pinKey);
-    const group = inGroupTree(session);
-    const typeFilter = Boolean(
-      settings.onlyPinned || settings.onlyGroups || settings.onlyRegular,
-    );
+    const pinned = session.hostPinned === true || threadPins.has(pinKey);
+    const group = typeFilter && inGroupTree(session);
     const typeMatch = typeFilter
       ? Boolean(
           (settings.onlyPinned && pinned) ||
@@ -600,14 +631,16 @@ export function filterSessions(sessions, settings, query = "") {
             (settings.onlyRegular && !group && !pinned),
         )
       : false;
-    if ((activityOnly || explicitStatuses.length || typeFilter) && !(statusMatch || typeMatch)) {
+    if (typeFilter && !typeMatch) {
+      return false;
+    }
+    if ((activityOnly || explicitStatuses.length) && !statusMatch) {
       return false;
     }
     if (search) {
-      const workspaces = settings.workspaces || [];
       const workspaceTitles = [];
       for (const candidate of [
-        effectiveProjectKey(session, workspaces),
+        projectPath,
         session.groupCwd,
         session.cwd,
       ]) {
@@ -729,6 +762,9 @@ function applySubtreeStates(sessions) {
 }
 
 export function groupSessions(sessions, settings = {}, query = "", now = Date.now()) {
+  const workspaces = settings.workspaces || [];
+  const memberships = settings.workspaceMemberships || indexWorkspaceMemberships(workspaces);
+  settings = { ...settings, workspaceMemberships: memberships };
   for (const session of sessions) {
     delete session.effectiveUpdatedAtMs;
     delete session.subtreeState;
@@ -740,29 +776,48 @@ export function groupSessions(sessions, settings = {}, query = "", now = Date.no
   const structureSettings = Object.assign({}, settings, {
     status: "all",
     statuses: [],
+    activityOnly: false,
     onlyPinned: false,
     onlyGroups: false,
     onlyRegular: false,
     hideScratch: false,
   });
-  const candidate = filterSessions(sessions, structureSettings, query);
+  const candidate = filterSessions(sessions, structureSettings);
   applyEffectiveRecency(candidate);
   applySubtreeStates(candidate);
   const groups = new Map();
   const filtered = filterSessions(sessions, settings, query);
+  if (query.trim() || settings.activityOnly || settings.statuses?.length ||
+      (settings.status && settings.status !== "all")) {
+    const allowed = new Set(candidate);
+    const byAlias = indexSessionsByAlias(candidate);
+    const children = childrenByParentSession(candidate, byAlias);
+    const included = new Set(filtered);
+    const pending = [...filtered];
+    while (pending.length) {
+      const session = pending.pop();
+      const parent = byAlias.get(session.parentThreadId);
+      for (const relative of [parent, ...(children.get(session) || [])]) {
+        if (relative && allowed.has(relative) && !included.has(relative)) {
+          included.add(relative);
+          filtered.push(relative);
+          pending.push(relative);
+        }
+      }
+    }
+  }
   if (settings.hideScratch !== false) {
-    const workspaces = settings.workspaces || [];
     // An explicit workspace assignment (sidebar projection or persisted
     // assignment) and a workspace registry membership both outrank the
     // heuristic that lets a project-less parent follow one of its children.
     const hasAssignedWorkspace = (session) =>
-      Boolean(workspaceForSession(session, workspaces)) ||
+      Boolean(workspaceForSession(session, workspaces, memberships)) ||
       Boolean(
         !session.scratchGroupCwd &&
           session.groupCwd &&
           workspaceFor(session.groupCwd, workspaces),
       );
-    const projectOf = (session) => effectiveProjectKey(session, workspaces);
+    const projectOf = (session) => effectiveProjectKey(session, workspaces, memberships);
     const childParent = new Map();
     for (const session of filtered) {
       if (!session.parentThreadId || isScratchCwd(projectOf(session), settings.projectlessRoot)) {
@@ -804,7 +859,7 @@ export function groupSessions(sessions, settings = {}, query = "", now = Date.no
       }
       if (
         !isScratchCwd(
-          effectiveProjectKey(parent, settings.workspaces || []),
+          projectOf(parent),
           settings.projectlessRoot,
         )
       ) {
@@ -827,7 +882,7 @@ export function groupSessions(sessions, settings = {}, query = "", now = Date.no
         if (
           visible.has(session.id) ||
           !isScratchCwd(
-            effectiveProjectKey(session, settings.workspaces || []),
+            projectOf(session),
             settings.projectlessRoot,
           )
         ) {
@@ -928,7 +983,6 @@ export function groupSessions(sessions, settings = {}, query = "", now = Date.no
     }
   }
   const order = settings.order || [];
-  const workspaces = settings.workspaces || [];
   const projectKeys = columns.map((column) => column.key).filter((key) => key && key !== "*");
   const labelCounts = new Map();
   for (const column of columns) {

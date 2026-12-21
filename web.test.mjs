@@ -5,7 +5,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { activate } from "./web/index.mjs";
-import { mountBoard, reconcileHostPins } from "./page.mjs";
+import { mount, mountBoard, reconcileHostPins } from "./page.mjs";
+import { createRowWindow } from "./shared/row-window.mjs";
+import { isMobileDevice, watchMobileEnabled } from "./shared/mobile.mjs";
 import { activate as activateBackend } from "./backend.mjs";
 
 function createWorld() {
@@ -71,6 +73,132 @@ function snapshot() {
     },
   };
 }
+
+test("mobile setting controls web entry", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (Linux; Android 14) Mobile",
+    configurable: true,
+  });
+  const controller = new dom.window.AbortController();
+  const disposers = [];
+  const listeners = new Set();
+  let panelCount = 0;
+  const api = {
+    signal: controller.signal,
+    track: (dispose) => disposers.push(dispose),
+    panels: {
+      register: () => {
+        panelCount += 1;
+        return () => { panelCount -= 1; };
+      },
+    },
+    storage: {
+      get: async () => ({}),
+      onChange: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+    backend: { invoke: async () => ({ sessions: [] }) },
+  };
+  await activate(api);
+  assert.equal(panelCount, 0);
+  assert.equal(document.querySelector(".pb-float"), null);
+  for (const listener of listeners) {
+    listener({ mobileEnabled: true });
+  }
+  assert.equal(panelCount, 1);
+  assert.ok(document.querySelector(".pb-float"));
+  for (const listener of listeners) {
+    listener({ mobileEnabled: false });
+  }
+  assert.equal(panelCount, 0);
+  assert.equal(document.querySelector(".pb-float"), null);
+  controller.abort();
+  for (const dispose of disposers) {
+    dispose();
+  }
+  assert.equal(listeners.size, 0);
+  dom.window.close();
+});
+
+test("desktop web entry stays enabled when mobile setting is off", async () => {
+  const dom = createWorld();
+  const controller = new dom.window.AbortController();
+  const disposers = [];
+  let registered = false;
+  await activate({
+    signal: controller.signal,
+    track: (dispose) => disposers.push(dispose),
+    panels: { register: () => { registered = true; return () => {}; } },
+    storage: { get: async () => ({ mobileEnabled: false }), onChange: () => () => {} },
+    backend: { invoke: async () => ({ sessions: [] }) },
+  });
+  assert.equal(registered, true);
+  assert.ok(document.querySelector(".pb-float"));
+  controller.abort();
+  for (const dispose of disposers) {
+    dispose();
+  }
+  dom.window.close();
+});
+
+test("a newer mobile setting wins over a delayed settings read", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (Linux; Android 14) Mobile",
+    configurable: true,
+  });
+  const controller = new dom.window.AbortController();
+  const disposers = [];
+  let change;
+  let resolveSettings;
+  let registered = 0;
+  const activation = activate({
+    signal: controller.signal,
+    track: (dispose) => disposers.push(dispose),
+    panels: { register: () => { registered += 1; return () => { registered -= 1; }; } },
+    storage: {
+      get: () => new Promise((resolve) => { resolveSettings = resolve; }),
+      onChange: (listener) => { change = listener; return () => {}; },
+    },
+    backend: { invoke: async () => ({ sessions: [] }) },
+  });
+  change({ mobileEnabled: true });
+  resolveSettings({ mobileEnabled: false });
+  await activation;
+  assert.equal(registered, 1);
+  controller.abort();
+  for (const dispose of disposers) {
+    dispose();
+  }
+  assert.equal(registered, 0);
+  dom.window.close();
+});
+
+test("mobile standalone page follows the mobile setting", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+    configurable: true,
+  });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { api, state } = makeBoardApi(dom, snapshot());
+  const cleanup = await mount(container, api);
+  assert.match(container.textContent, /未在移动端启用/u);
+  assert.equal(state.calls.snapshot, 0);
+  api.emitStorage({ mobileEnabled: true });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(container.querySelector(".pb-root"));
+  api.emitStorage({ mobileEnabled: false });
+  assert.match(container.textContent, /未在移动端启用/u);
+  assert.equal(container.querySelector(".pb-root"), null);
+  cleanup();
+  assert.equal(state.storageListeners.size, 0);
+  dom.window.close();
+});
 
 test("completion viewed in the active session is read when opening the board", async () => {
   const dom = createWorld();
@@ -1992,9 +2120,50 @@ test("search match count respects hidden workspace membership", async () => {
   const input = container.querySelector(".pb-search-input");
   input.value = "Moved";
   input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await new Promise((resolve) => setTimeout(resolve, 300));
   assert.match(container.querySelector(".pb-head-meta").textContent, /0 条匹配/u);
   assert.equal(container.querySelectorAll(".pb-col").length, 0);
+  cleanup();
+  dom.window.close();
+});
+
+test("search waits for typing and shows a matching child under its parent", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const snap = snapshot();
+  snap.sessions[0].hostThreadId = "parent";
+  snap.sessions[0].title = "Parent";
+  snap.sessions.push({
+    ...snap.sessions[0],
+    id: "codex:child",
+    nativeId: "child",
+    hostThreadId: "child",
+    parentThreadId: "parent",
+    title: "Needle child",
+    subagent: true,
+  });
+  const { api } = makeBoardApi(dom, snap);
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  container.querySelector('.pb-btn[aria-label="搜索会话或项目"]').click();
+  const input = container.querySelector(".pb-search-input");
+  input.value = "Needle";
+  input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  assert.ok(rowByTitle(container, "Needle child")?.closest("[hidden]"));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const parent = rowByTitle(container, "Parent");
+  const child = rowByTitle(container, "Needle child");
+  assert.ok(parent);
+  assert.ok(child);
+  assert.ok(parent.parentElement.contains(child));
+  assert.equal(child.closest("[hidden]"), null);
+  assert.equal(child.querySelector("mark.pb-search-highlight")?.textContent, "Needle");
+  assert.equal(parent.querySelector("mark.pb-search-highlight"), null);
+  input.value = "";
+  input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  assert.ok(rowByTitle(container, "Parent"));
+  assert.equal(container.querySelector("mark.pb-search-highlight"), null);
   cleanup();
   dom.window.close();
 });
@@ -3475,6 +3644,51 @@ test("activity updates during a snapshot load are coalesced", async () => {
   dom.window.close();
 });
 
+test("a failed snapshot chunk leaves the displayed cache intact", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const cached = snapshot();
+  const replacement = snapshot();
+  replacement.sessions[0].title = "Replacement session";
+  let fail = true;
+  const { api } = makeBoardApi(dom, null, { cachedSnapshot: cached });
+  const invoke = api.backend.invoke;
+  const json = JSON.stringify(replacement);
+  const split = Math.floor(json.length / 2);
+  api.backend.invoke = async (method, params) => {
+    if (method === "board.snapshot") {
+      return { snapshotId: "new", chunkCount: 2, chunk: json.slice(0, split) };
+    }
+    if (method === "board.snapshotChunk") {
+      if (fail) {
+        throw new Error("Connection closed");
+      }
+      assert.deepEqual(params, { snapshotId: "new", index: 1 });
+      return json.slice(split);
+    }
+    return invoke(method, params);
+  };
+  let refresh;
+  api.activity = {
+    onChange(listener) {
+      refresh = listener;
+      return () => {};
+    },
+  };
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(rowByTitle(container, cached.sessions[0].title));
+  assert.equal(container.querySelector(".pb-toast")?.hidden, false);
+  fail = false;
+  refresh();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.ok(rowByTitle(container, replacement.sessions[0].title));
+  assert.equal(rowByTitle(container, cached.sessions[0].title), undefined);
+  cleanup();
+  dom.window.close();
+});
+
 test("group pin pending timeout restores host state and cleanup clears the timer", async () => {
   const runCase = async (cleanupBeforeTimeout) => {
     const dom = createWorld();
@@ -3806,15 +4020,19 @@ test("activity view clears session-type filters and restores them", async () => 
   button.click();
   await new Promise((resolve) => setTimeout(resolve, 170));
   let prefs = JSON.parse(state.values.boardPrefs);
-  assert.equal(prefs.onlyPinned, false);
-  assert.equal(prefs.onlyGroups, false);
-  assert.equal(prefs.onlyRegular, false);
-  button.click();
-  await new Promise((resolve) => setTimeout(resolve, 170));
-  prefs = JSON.parse(state.values.boardPrefs);
+  assert.equal(prefs.activityOnly, true);
   assert.equal(prefs.onlyPinned, true);
   assert.equal(prefs.onlyGroups, true);
   assert.equal(prefs.onlyRegular, true);
+  assert.equal(container.querySelectorAll(".pb-row").length, 0);
+  button.click();
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  prefs = JSON.parse(state.values.boardPrefs);
+  assert.equal(prefs.activityOnly, false);
+  assert.equal(prefs.onlyPinned, true);
+  assert.equal(prefs.onlyGroups, true);
+  assert.equal(prefs.onlyRegular, true);
+  assert.equal(container.querySelectorAll(".pb-row").length, 1);
   cleanup();
   dom.window.close();
 });
@@ -3843,6 +4061,22 @@ test("header activity view shows running, waiting and unread sessions", async ()
       title: "Running thread",
       cwd: "/Users/me/Demo/run",
       state: "running",
+      parentThreadId: "host-parent",
+    },
+    {
+      ...base,
+      id: "codex:parent",
+      hostThreadId: "host-parent",
+      title: "Parent thread",
+      cwd: "/Users/me/Demo/run",
+    },
+    {
+      ...base,
+      id: "codex:sibling",
+      hostThreadId: "host-sibling",
+      parentThreadId: "host-parent",
+      title: "Sibling thread",
+      cwd: "/Users/me/Demo/run",
     },
     {
       ...base,
@@ -3884,7 +4118,10 @@ test("header activity view shows running, waiting and unread sessions", async ()
   assert.equal(container.querySelector(".pb-head-meta").textContent, "4 个项目");
   runningButton.click();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(container.querySelectorAll(".pb-row-title-text").length, 3);
+  assert.equal(container.querySelectorAll(".pb-row-title-text").length, 5);
+  const parent = rowByTitle(container, "Parent thread");
+  assert.ok(parent.parentElement.contains(rowByTitle(container, "Running thread")));
+  assert.equal(rowByTitle(container, "Sibling thread").closest("[hidden]"), null);
   assert.equal(container.querySelector(".pb-head-meta").textContent, "3 个项目");
   assert.equal(
     container.querySelector('.pb-head-actions button[aria-label="显示全部"]'),
@@ -3892,7 +4129,7 @@ test("header activity view shows running, waiting and unread sessions", async ()
   );
   runningButton.click();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(container.querySelectorAll(".pb-row-title-text").length, 4);
+  assert.equal(container.querySelectorAll(".pb-row-title-text").length, 6);
   assert.equal(container.querySelector(".pb-head-meta").textContent, "4 个项目");
   cleanup();
   dom.window.close();
@@ -5091,6 +5328,50 @@ function treeApi(dom, snap, emitRef) {
   };
 }
 
+test("flat sidebar session rows detach a child even when the tree edge is stale", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const sidebar = document.createElement("div");
+  sidebar.setAttribute("data-cx-region", "sidebar");
+  markSidebarVisible(sidebar);
+  const group = document.createElement("div");
+  group.setAttribute("data-sidebar-group", "/Users/me/Demo/sidebar");
+  for (const id of ["host-parent", "host-child"]) {
+    const row = document.createElement("div");
+    row.setAttribute("data-row-key", `session:${id}`);
+    row.setAttribute("data-thread-depth", "0");
+    group.append(row);
+  }
+  sidebar.append(group);
+  document.body.append(sidebar);
+  const snap = snapshot();
+  const parent = {
+    ...snap.sessions[0],
+    id: "codex:parent",
+    nativeId: "parent",
+    threadId: "parent",
+    hostThreadId: "host-parent",
+    title: "Parent thread",
+  };
+  const child = {
+    ...snap.sessions[0],
+    id: "codex:child",
+    nativeId: "child",
+    threadId: "child",
+    hostThreadId: "host-child",
+    title: "Child thread",
+    parentThreadId: "host-parent",
+  };
+  snap.sessions = [parent, child];
+  const { api } = makeBoardApi(dom, snap, { values: { boardPrefs: "{}" } });
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(rowByTitle(container, "Child thread").closest(".pb-thread-children"), null);
+  cleanup();
+  dom.window.close();
+});
+
 test("a detached child follows the host thread tree parent edge", async () => {
   const dom = createWorld();
   const container = document.createElement("div");
@@ -5681,5 +5962,1155 @@ test("viewed completion is cached only after markSeen confirms the key", async (
   for (const dispose of disposers) {
     dispose();
   }
+  dom.window.close();
+});
+
+function activityGroupSnapshot() {
+  const snap = snapshot();
+  snap.meta.groups = [
+    {
+      roomId: "room-activity",
+      title: "Group room",
+      defaultCwd: snap.sessions[0].cwd,
+      updatedAt: new Date().toISOString(),
+      lastSeq: 1,
+      members: [{ threadId: "w1", displayName: "Member", status: "active" }],
+    },
+  ];
+  return snap;
+}
+
+test("activity view preserves type filters across remounts", async () => {
+  const dom = createWorld();
+  const first = document.createElement("div");
+  document.body.append(first);
+  const snap = activityGroupSnapshot();
+  const { api, state } = makeBoardApi(dom, snap, {
+    values: { boardPrefs: JSON.stringify({ onlyGroups: true }) },
+  });
+  const cleanup = await mountBoard(first, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(rowByTitle(first, "Group room"));
+  assert.equal(rowByTitle(first, "Sidebar board thread"), undefined);
+  const button = first.querySelector('.pb-head-actions button[aria-label="活动视图"]');
+  button.click();
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  let prefs = JSON.parse(state.values.boardPrefs);
+  assert.equal(prefs.activityOnly, true);
+  assert.equal(prefs.onlyGroups, true);
+  assert.equal(rowByTitle(first, "Group room"), undefined);
+  cleanup();
+
+  const second = document.createElement("div");
+  document.body.append(second);
+  const remounted = makeBoardApi(dom, snap, { values: state.values });
+  const cleanupSecond = await mountBoard(second, remounted.api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const showAll = second.querySelector('.pb-head-actions button[aria-label="显示全部"]');
+  assert.ok(showAll);
+  showAll.click();
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  prefs = JSON.parse(remounted.state.values.boardPrefs);
+  assert.equal(prefs.activityOnly, false);
+  assert.equal(prefs.onlyGroups, true);
+  assert.ok(rowByTitle(second, "Group room"));
+  assert.equal(rowByTitle(second, "Sidebar board thread"), undefined);
+  cleanupSecond();
+  dom.window.close();
+});
+
+test("activity view does not overwrite type filters changed by another window", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { api, state } = makeBoardApi(dom, activityGroupSnapshot(), {
+    values: { boardPrefs: JSON.stringify({ onlyGroups: true }) },
+  });
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const button = container.querySelector('.pb-head-actions button[aria-label="活动视图"]');
+  button.click();
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  const external = JSON.parse(state.values.boardPrefs);
+  external.onlyPinned = true;
+  api.emitStorage({ ...state.values, boardPrefs: JSON.stringify(external) });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  button.click();
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  const saved = JSON.parse(state.values.boardPrefs);
+  assert.equal(saved.activityOnly, false);
+  assert.equal(saved.onlyPinned, true);
+  assert.equal(saved.onlyGroups, true);
+  cleanup();
+  dom.window.close();
+});
+
+test("empty-state reset does not revive activity view type filters", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { api, state } = makeBoardApi(dom, snapshot(), {
+    values: { boardPrefs: JSON.stringify({ onlyGroups: true }) },
+  });
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  container.querySelector('.pb-head-actions button[aria-label="活动视图"]').click();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(container.querySelector(".pb-zero-btn")?.textContent, "恢复全部会话");
+  container.querySelector(".pb-zero-btn").click();
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  let saved = JSON.parse(state.values.boardPrefs);
+  assert.equal(saved.activityOnly, false);
+  assert.equal(saved.onlyGroups, false);
+  container.querySelector('.pb-btn[aria-label="视图选项"]').click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const allStatuses = [...container.querySelectorAll(".pb-pop-option")].find((node) =>
+    node.textContent.includes("全部状态"),
+  );
+  assert.ok(allStatuses);
+  allStatuses.click();
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  saved = JSON.parse(state.values.boardPrefs);
+  assert.equal(saved.onlyGroups, false);
+  assert.ok(rowByTitle(container, "Sidebar board thread"));
+  cleanup();
+  dom.window.close();
+});
+
+test("flat recent sidebar rows detach a child across tree replays", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const sidebar = document.createElement("div");
+  sidebar.setAttribute("data-cx-region", "sidebar");
+  markSidebarVisible(sidebar);
+  for (const id of ["host-parent", "host-child"]) {
+    const row = document.createElement("div");
+    row.setAttribute("data-row-key", `recent:${id}`);
+    row.setAttribute("data-thread-depth", "0");
+    sidebar.append(row);
+  }
+  document.body.append(sidebar);
+  const snap = snapshot();
+  const parent = {
+    ...snap.sessions[0],
+    id: "codex:parent",
+    nativeId: "parent",
+    threadId: "parent",
+    hostThreadId: "host-parent",
+    title: "Parent thread",
+  };
+  const child = {
+    ...snap.sessions[0],
+    id: "codex:child",
+    nativeId: "child",
+    threadId: "child",
+    hostThreadId: "host-child",
+    title: "Child thread",
+    parentThreadId: "host-parent",
+  };
+  snap.sessions = [parent, child];
+  const emit = {};
+  const cleanup = await mountBoard(container, treeApi(dom, snap, emit));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  emit.listener({
+    nodes: {
+      "host-parent": { status: "idle", archived: false, updatedAtMs: 1 },
+      "host-child": { status: "idle", archived: false, updatedAtMs: 1 },
+    },
+    parents: { "host-child": "host-parent" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(rowByTitle(container, "Child thread").closest(".pb-thread-children"), null);
+  cleanup();
+  dom.window.close();
+});
+
+test("linked sidebar rows detach a child and secondary recent rows do not override them", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const sidebar = document.createElement("div");
+  sidebar.setAttribute("data-cx-region", "sidebar");
+  markSidebarVisible(sidebar);
+  const workspaceGroup = document.createElement("div");
+  workspaceGroup.setAttribute("data-sidebar-group", "workspace-1");
+  const linked = document.createElement("div");
+  linked.setAttribute("data-row-key", "linked:workspace-1:host-child");
+  linked.setAttribute("data-thread-depth", "0");
+  workspaceGroup.append(linked);
+  sidebar.append(workspaceGroup);
+  document.body.append(sidebar);
+  const snap = snapshot();
+  const parent = {
+    ...snap.sessions[0],
+    id: "codex:parent",
+    nativeId: "parent",
+    threadId: "parent",
+    hostThreadId: "host-parent",
+    title: "Parent thread",
+  };
+  const child = {
+    ...snap.sessions[0],
+    id: "codex:child",
+    nativeId: "child",
+    threadId: "child",
+    hostThreadId: "host-child",
+    title: "Child thread",
+    parentThreadId: "host-parent",
+  };
+  snap.sessions = [parent, child];
+  const emit = {};
+  const cleanup = await mountBoard(container, treeApi(dom, snap, emit));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  emit.listener({
+    nodes: {
+      "host-parent": { status: "idle", archived: false, updatedAtMs: 1 },
+      "host-child": { status: "idle", archived: false, updatedAtMs: 1 },
+    },
+    parents: { "host-child": "host-parent" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(rowByTitle(container, "Child thread").closest(".pb-thread-children"), null);
+  cleanup();
+  dom.window.close();
+
+  const second = createWorld();
+  const secondContainer = document.createElement("div");
+  document.body.append(secondContainer);
+  const secondSidebar = document.createElement("div");
+  secondSidebar.setAttribute("data-cx-region", "sidebar");
+  markSidebarVisible(secondSidebar);
+  const group = document.createElement("div");
+  group.setAttribute("data-sidebar-group", "workspace-1");
+  for (const [id, depth] of [["host-parent", "0"], ["host-child", "1"]]) {
+    const row = document.createElement("div");
+    row.setAttribute("data-row-key", `session:${id}`);
+    row.setAttribute("data-thread-depth", depth);
+    group.append(row);
+  }
+  const recentGroup = document.createElement("div");
+  recentGroup.setAttribute("data-sidebar-group", "recent");
+  const recentChild = document.createElement("div");
+  recentChild.setAttribute("data-row-key", "recent:host-child");
+  recentChild.setAttribute("data-thread-depth", "0");
+  recentGroup.append(recentChild);
+  secondSidebar.append(group, recentGroup);
+  document.body.append(secondSidebar);
+  const secondSnap = snapshot();
+  secondSnap.sessions = [
+    {
+      ...secondSnap.sessions[0],
+      id: "codex:parent",
+      nativeId: "parent",
+      threadId: "parent",
+      hostThreadId: "host-parent",
+      title: "Parent thread",
+    },
+    {
+      ...secondSnap.sessions[0],
+      id: "codex:child",
+      nativeId: "child",
+      threadId: "child",
+      hostThreadId: "host-child",
+      title: "Child thread",
+      parentThreadId: "host-parent",
+    },
+  ];
+  const secondBoard = makeBoardApi(second, secondSnap, { values: { boardPrefs: "{}" } });
+  const cleanupSecond = await mountBoard(secondContainer, secondBoard.api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(rowByTitle(secondContainer, "Child thread").closest(".pb-thread-children"));
+  cleanupSecond();
+  second.window.close();
+});
+
+test("clearing search resets collapsed search children and sections", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const snap = snapshot();
+  snap.sessions[0].hostThreadId = "parent";
+  snap.sessions[0].title = "Parent";
+  snap.sessions[0].unread = true;
+  snap.sessions.push({
+    ...snap.sessions[0],
+    id: "codex:child",
+    nativeId: "child",
+    hostThreadId: "child",
+    parentThreadId: "parent",
+    title: "Needle child",
+    subagent: true,
+  });
+  const { api } = makeBoardApi(dom, snap, {
+    values: { boardPrefs: JSON.stringify({ statuses: ["unread"] }) },
+  });
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const input = container.querySelector(".pb-search-input");
+  const search = (value) => {
+    input.value = value;
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  };
+  search("Needle");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  rowByTitle(container, "Parent").querySelector(".pb-sub-toggle").click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.ok(rowByTitle(container, "Needle child").closest("[hidden]"));
+  container.querySelector(".pb-search-clear").click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(rowByTitle(container, "Needle child").closest("[hidden]"), null);
+
+  search("Needle");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  rowByTitle(container, "Parent").querySelector(".pb-sub-toggle").click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  input.dispatchEvent(
+    new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(rowByTitle(container, "Needle child").closest("[hidden]"), null);
+
+  search("Needle");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  rowByTitle(container, "Parent").querySelector(".pb-sub-toggle").click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  container.querySelector('.pb-btn[aria-label="视图选项"]').click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const unread = [...container.querySelectorAll(".pb-pop-option")].find((node) =>
+    node.textContent.includes("只看已完成"),
+  );
+  assert.ok(unread);
+  unread.click();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(rowByTitle(container, "Needle child").closest("[hidden]"), null);
+
+  search("No match anywhere");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(container.querySelector(".pb-zero-text")?.textContent, "没有匹配的会话");
+  container.querySelector(".pb-zero-btn").click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.ok(rowByTitle(container, "Parent"));
+  cleanup();
+  dom.window.close();
+});
+
+test("search ignores IME composition input until compositionend", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const snap = snapshot();
+  snap.sessions[0].hostThreadId = "parent";
+  snap.sessions[0].title = "Parent";
+  snap.sessions.push({
+    ...snap.sessions[0],
+    id: "codex:child",
+    nativeId: "child",
+    hostThreadId: "child",
+    parentThreadId: "parent",
+    title: "Needle child",
+    subagent: true,
+  });
+  const { api } = makeBoardApi(dom, snap);
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const input = container.querySelector(".pb-search-input");
+  input.dispatchEvent(new dom.window.Event("compositionstart", { bubbles: true }));
+  input.value = "zzz";
+  const composing = new dom.window.Event("input", { bubbles: true });
+  Object.defineProperty(composing, "isComposing", { value: true });
+  input.dispatchEvent(composing);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(container.querySelector(".pb-zero"), null);
+  assert.equal(container.querySelectorAll(".pb-row").length, 2);
+  input.value = "Needle";
+  input.dispatchEvent(new dom.window.Event("compositionend", { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(rowByTitle(container, "Needle child"));
+  assert.equal(container.querySelector(".pb-zero"), null);
+  cleanup();
+  dom.window.close();
+});
+
+test("collapsed sections are not counted as column-limited older rows", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const snap = snapshot();
+  const base = snap.sessions[0];
+  snap.sessions = Array.from({ length: 7 }, (_, index) => ({
+    ...base,
+    id: `codex:row-${index}`,
+    nativeId: `row-${index}`,
+    hostThreadId: `host-row-${index}`,
+    title: `Row ${index}`,
+  }));
+  const { api } = makeBoardApi(dom, snap, {
+    values: { boardPrefs: JSON.stringify({ colLimit: 5 }) },
+  });
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.match(container.querySelector(".pb-more").textContent, /更早的 2 个未显示/u);
+  container.querySelector(".pb-sec-toggle").click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(container.querySelector(".pb-sec-rows").hidden, true);
+  assert.equal(container.querySelector(".pb-count").textContent, "0/7");
+  assert.match(container.querySelector(".pb-more").textContent, /更早的 2 个未显示/u);
+  const head = container.querySelector(".pb-col-head");
+  head.dispatchEvent(new dom.window.Event("pointerenter"));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const tip = container.querySelector(".pb-tip");
+  assert.equal(tip.hidden, false);
+  assert.match(tip.textContent, /更早的 2 个未显示/u);
+  assert.doesNotMatch(tip.textContent, /更早的 7/u);
+  cleanup();
+  dom.window.close();
+
+  const second = createWorld();
+  const secondContainer = document.createElement("div");
+  document.body.append(secondContainer);
+  const secondSnap = snapshot();
+  const secondBase = secondSnap.sessions[0];
+  secondSnap.sessions = [
+    secondBase,
+    { ...secondBase, id: "codex:row-1", nativeId: "row-1", hostThreadId: "host-row-1", title: "Row 1" },
+  ];
+  const secondBoard = makeBoardApi(second, secondSnap, { values: { boardPrefs: "{}" } });
+  const cleanupSecond = await mountBoard(secondContainer, secondBoard.api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(secondContainer.querySelector(".pb-more"), null);
+  secondContainer.querySelector(".pb-sec-toggle").click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const secondHead = secondContainer.querySelector(".pb-col-head");
+  secondHead.dispatchEvent(new second.window.Event("pointerenter"));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.doesNotMatch(secondContainer.querySelector(".pb-tip").textContent, /个未显示/u);
+  cleanupSecond();
+  second.window.close();
+});
+
+test("collapsing and expanding a section above the viewport preserves scroll anchor", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const snap = snapshot();
+  const base = snap.sessions[0];
+  snap.sessions = [
+    base,
+    {
+      ...base,
+      id: "codex:older",
+      nativeId: "older",
+      hostThreadId: "host-older",
+      title: "Older row",
+      updatedAtMs: Date.now() - 10 * 86400000,
+    },
+  ];
+  const { api } = makeBoardApi(dom, snap, { values: { boardPrefs: "{}" } });
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const body = container.querySelector(".pb-col-body");
+  const head = container.querySelector(".pb-sec");
+  const rows = container.querySelector(".pb-sec-rows");
+  Object.defineProperty(body, "clientHeight", { configurable: true, value: 600 });
+  body.getBoundingClientRect = () => ({
+    top: 0, bottom: 600, left: 0, right: 300, width: 300, height: 600, toJSON() {},
+  });
+  head.getBoundingClientRect = () => ({
+    top: -140, bottom: -100, left: 0, right: 300, width: 300, height: 40, toJSON() {},
+  });
+  rows.getBoundingClientRect = () =>
+    rows.hidden
+      ? { top: -100, bottom: -100, left: 0, right: 300, width: 300, height: 0, toJSON() {} }
+      : { top: -100, bottom: 300, left: 0, right: 300, width: 300, height: 400, toJSON() {} };
+  body.scrollTop = 600;
+  head.click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(rows.hidden, true);
+  assert.equal(body.scrollTop, 200);
+  head.click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(rows.hidden, false);
+  assert.equal(body.scrollTop, 600);
+  cleanup();
+  dom.window.close();
+});
+
+test("group menu closes on board refresh and ignores a disconnected anchor", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const snap = snapshot();
+  snap.meta.groups = [
+    {
+      roomId: "room-menu",
+      title: "群聊菜单",
+      defaultCwd: snap.sessions[0].cwd,
+      updatedAt: new Date().toISOString(),
+      lastSeq: 1,
+      members: [{ threadId: "w1", displayName: "成员", status: "active" }],
+    },
+  ];
+  const { api, state } = makeBoardApi(dom, snap, { values: { boardPrefs: "{}" } });
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  let groupRow = rowByTitle(container, "群聊菜单");
+  assert.ok(groupRow);
+  groupRow.querySelector(".pb-row-act").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(container.querySelector(".pb-group-menu"));
+  const nextPrefs = JSON.parse(state.values.boardPrefs);
+  nextPrefs.rowHeight = 40;
+  api.emitStorage({ ...state.values, boardPrefs: JSON.stringify(nextPrefs) });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(container.querySelector(".pb-group-menu"), null);
+
+  groupRow = rowByTitle(container, "群聊菜单");
+  groupRow.querySelector(".pb-row-act").click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const menu = container.querySelector(".pb-group-menu");
+  assert.ok(menu);
+  groupRow.remove();
+  const pin = [...menu.querySelectorAll(".pb-group-menu-item")].find((button) =>
+    button.textContent.includes("置顶群聊"),
+  );
+  assert.ok(pin);
+  pin.click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(container.querySelector(".pb-group-menu"), null);
+  assert.match(container.querySelector(".pb-toast").textContent, /无法打开群聊菜单/u);
+  cleanup();
+  dom.window.close();
+});
+
+test("preset group avatars fall back when the asset cannot load", async () => {
+  for (const mode of ["empty", "reject", "error"]) {
+    const dom = createWorld();
+    const container = document.createElement("div");
+    document.body.append(container);
+    const snap = snapshot();
+    snap.meta.groups = [
+      {
+        roomId: "preset-room",
+        title: "Preset group",
+        avatar: "builtin:studio-core-dev",
+        defaultCwd: snap.sessions[0].cwd,
+        updatedAt: new Date().toISOString(),
+        lastSeq: 1,
+        members: [{ threadId: "preset-member", displayName: "Member", status: "active" }],
+      },
+    ];
+    const { api } = makeBoardApi(dom, snap);
+    if (mode === "empty") {
+      api.assets.url = async () => "";
+    } else if (mode === "reject") {
+      api.assets.url = async () => {
+        throw new Error("unavailable");
+      };
+    } else {
+      api.assets.url = async (path) => `/assets/${path}`;
+    }
+    const cleanup = await mountBoard(container, api);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const row = rowByTitle(container, "Preset group");
+    assert.ok(row);
+    if (mode === "error") {
+      const image = row.querySelector(".pb-group-preset");
+      assert.ok(image);
+      image.dispatchEvent(new dom.window.Event("error"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(row.querySelector(".pb-group-preset"), null, mode);
+    assert.ok(row.querySelector(".pb-group-icon"), mode);
+    cleanup();
+    dom.window.close();
+  }
+});
+
+test("startup displays the frame while settings and cached snapshot are pending", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  let resolveSettings;
+  let resolveCached;
+  let cacheStarted = false;
+  const cached = snapshot();
+  const { api } = makeBoardApi(dom, cached);
+  api.storage.get = () => new Promise((resolve) => {
+    resolveSettings = resolve;
+  });
+  const invoke = api.backend.invoke;
+  api.backend.invoke = (method, params) => {
+    if (method === "board.cachedSnapshot") {
+      cacheStarted = true;
+      return new Promise((resolve) => {
+        resolveCached = resolve;
+      });
+    }
+    return invoke(method, params);
+  };
+  const mounting = mountBoard(container, api);
+  assert.ok(container.querySelector(".pb-head"));
+  assert.equal(container.querySelector(".pb-root").inert, true);
+  assert.equal(cacheStarted, true);
+  resolveCached(cached);
+  resolveSettings({ boardPrefs: JSON.stringify({ view: "list" }) });
+  const cleanup = await mounting;
+  assert.equal(container.querySelector(".pb-root").inert, false);
+  assert.equal(container.querySelector(".pb-root").hasAttribute("aria-busy"), false);
+  assert.ok(container.querySelector(".pb-list-card"));
+  assert.ok(rowByTitle(container, cached.sessions[0].title));
+  cleanup();
+  dom.window.close();
+});
+
+test("aborting during the initial cached snapshot load stops startup", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const controller = new dom.window.AbortController();
+  let resolveChunk;
+  let snapshotCalls = 0;
+  let setCalls = 0;
+  const api = {
+    id: "project-board",
+    apiVersion: 1,
+    hostTarget: "web",
+    locale: "zh-CN",
+    onLocaleChange: () => () => {},
+    colorScheme: "light",
+    onColorSchemeChange: () => () => {},
+    signal: controller.signal,
+    assets: { url: async () => "" },
+    storage: {
+      get: async () => ({ boardPrefs: "{}" }),
+      set: async (next) => {
+        setCalls += 1;
+        return next;
+      },
+      onChange: () => () => {},
+    },
+    backend: {
+      invoke: async (method) => {
+        if (method === "board.cachedSnapshot") {
+          return { snapshotId: "gen-1", chunkCount: 2, chunk: '{"sessions":[' };
+        }
+        if (method === "board.snapshotChunk") {
+          return new Promise((resolve) => {
+            resolveChunk = resolve;
+          });
+        }
+        if (method === "board.snapshot") {
+          snapshotCalls += 1;
+          return snapshot();
+        }
+        if (method === "board.markSeen") {
+          return { ok: true };
+        }
+        throw new Error(`unknown method ${method}`);
+      },
+    },
+  };
+  const mountPromise = mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  controller.abort();
+  resolveChunk("]}");
+  await mountPromise;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(container.querySelector(".pb-root"), null);
+  assert.equal(setCalls, 0);
+  assert.equal(snapshotCalls, 0);
+  dom.window.close();
+});
+
+test("row window mounts visible rows and cleans up on clear and dispose", () => {
+  const dom = createWorld();
+  const doc = dom.window.document;
+  const scroller = doc.createElement("div");
+  doc.body.append(scroller);
+  Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 200 });
+  Object.defineProperty(scroller, "clientTop", { configurable: true, value: 0 });
+  scroller.getBoundingClientRect = () => ({
+    top: 0, bottom: 200, left: 0, right: 300, width: 300, height: 200, toJSON() {},
+  });
+  const section = doc.createElement("div");
+  scroller.append(section);
+  let sectionTop = 0;
+  section.getBoundingClientRect = () => ({
+    top: sectionTop, bottom: sectionTop + 2050, left: 0, right: 300, width: 300, height: 2050,
+    toJSON() {},
+  });
+  const removed = [];
+  let dragNode = null;
+  const windowed = createRowWindow(
+    scroller,
+    (entry) => {
+      const row = doc.createElement("div");
+      row.dataset.index = String(entry.index);
+      row.tabIndex = 0;
+      return row;
+    },
+    (node) => {
+      removed.push(node.dataset.index);
+    },
+    () => dragNode,
+  );
+  const entries = [
+    { index: 0, top: 0, end: 50, depth: 0 },
+    { index: 1, top: 50, end: 100, depth: 0 },
+    { index: 2, top: 1000, end: 1050, depth: 1 },
+    { index: 3, top: 2000, end: 2050, depth: 1 },
+  ];
+  windowed.set(section, entries);
+  windowed.update();
+  assert.equal(section.classList.contains("pb-window-rows"), true);
+  assert.equal(section.style.height, "2050px");
+  const indexes = () =>
+    [...section.children].map((node) => node.dataset.index).sort();
+  assert.deepEqual(indexes(), ["0", "1"]);
+  assert.equal(section.children[1].style.insetInlineStart, "0px");
+
+  const row1 = [...section.children].find((node) => node.dataset.index === "1");
+  row1.focus();
+  sectionTop = -1000;
+  windowed.update();
+  assert.ok(indexes().includes("1"));
+  assert.ok(indexes().includes("2"));
+  row1.blur();
+  windowed.update();
+  assert.equal(indexes().includes("1"), false);
+  assert.ok(removed.includes("1"));
+  assert.deepEqual(indexes(), ["2"]);
+
+  const row2 = [...section.children].find((node) => node.dataset.index === "2");
+  dragNode = row2;
+  sectionTop = -3000;
+  windowed.update();
+  assert.ok(indexes().includes("2"));
+  dragNode = null;
+  windowed.update();
+  assert.equal(indexes().includes("2"), false);
+
+  sectionTop = -2000;
+  windowed.update();
+  assert.ok(indexes().includes("3"));
+
+  windowed.clear(section);
+  assert.equal(section.classList.contains("pb-window-rows"), false);
+  assert.equal(section.style.height, "");
+  assert.equal(section.children.length, 0);
+  assert.ok(removed.includes("3"));
+
+  windowed.set(section, entries);
+  sectionTop = 0;
+  windowed.update();
+  assert.ok(section.children.length > 0);
+  const beforeDispose = removed.length;
+  windowed.dispose();
+  assert.ok(removed.length > beforeDispose);
+  assert.equal(section.children.length, 0);
+  assert.equal(section.classList.contains("pb-window-rows"), false);
+  windowed.update();
+  assert.equal(section.children.length, 0);
+  dom.window.close();
+});
+
+
+test("mobile board prefs save preserves a newer disabled setting during debounce", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (Linux; Android 14) Mobile",
+    configurable: true,
+  });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { api, state } = makeBoardApi(dom, snapshot(), {
+    values: { mobileEnabled: true, includeHostThreads: true },
+  });
+  const originalSet = api.storage.set;
+  api.storage.set = async (next) => {
+    const saved = await originalSet(next);
+    api.emitStorage(saved);
+    return saved;
+  };
+  const cleanup = await mount(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.ok(container.querySelector(".pb-root"));
+  container.querySelector('.pb-head-actions button[aria-label="活动视图"]').click();
+  api.emitStorage({ ...state.values, mobileEnabled: false });
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(state.values.mobileEnabled, false);
+  assert.equal(state.values.includeHostThreads, true);
+  assert.match(container.textContent, /未在移动端启用/u);
+  assert.equal(container.querySelector(".pb-root"), null);
+  const snapshotCalls = state.calls.snapshot;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(state.calls.snapshot, snapshotCalls);
+  assert.equal(state.storageListeners.size, 1);
+  cleanup();
+  assert.equal(state.storageListeners.size, 0);
+  dom.window.close();
+});
+
+test("mobile board prefs save preserves a disable that arrives while the write is in flight", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (Linux; Android 14) Mobile",
+    configurable: true,
+  });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { api, state } = makeBoardApi(dom, snapshot(), {
+    values: { mobileEnabled: true, includeHostThreads: true },
+  });
+  const originalSet = api.storage.set;
+  api.storage.set = async (next) => {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const saved = await originalSet(next);
+    return saved;
+  };
+  const cleanup = await mount(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  container.querySelector('.pb-head-actions button[aria-label="活动视图"]').click();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  api.emitStorage({ ...state.values, mobileEnabled: false });
+  await new Promise((resolve) => setTimeout(resolve, 520));
+  assert.equal(state.values.mobileEnabled, false);
+  assert.equal(state.values.includeHostThreads, true);
+  assert.equal(container.querySelector(".pb-root"), null);
+  assert.match(container.textContent, /未在移动端启用/u);
+  const snapshotCalls = state.calls.snapshot;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(state.calls.snapshot, snapshotCalls);
+  cleanup();
+  dom.window.close();
+});
+
+test("mobile mount failure cleans up, shows a retryable status, and can mount again", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (Linux; Android 14) Mobile",
+    configurable: true,
+  });
+  const container = document.createElement("div");
+  container.style.height = "12px";
+  document.body.append(container);
+  const { api, state } = makeBoardApi(dom, snapshot(), {
+    values: { mobileEnabled: true },
+  });
+  let calls = 0;
+  api.onLocaleChange = () => {
+    calls += 1;
+    if (calls === 2) {
+      throw new Error("start failed");
+    }
+    return () => {};
+  };
+  const cleanup = await mount(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(container.querySelector(".pb-root"), null);
+  assert.equal(container.style.height, "");
+  const status = container.querySelector(".pb-mobile-disabled");
+  assert.ok(status);
+  assert.equal(status.getAttribute("role"), "status");
+  assert.equal(status.getAttribute("aria-live"), "polite");
+  assert.match(status.textContent, /加载失败/u);
+  const retry = status.querySelector(".pb-mobile-retry");
+  assert.ok(retry);
+  retry.click();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.ok(container.querySelector(".pb-root"));
+  assert.equal(container.querySelector(".pb-mobile-disabled"), null);
+  assert.ok(state.calls.snapshot >= 1);
+  cleanup();
+  dom.window.close();
+});
+
+test("mobile activate handles a failing disposer and can register again", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (Linux; Android 14) Mobile",
+    configurable: true,
+  });
+  const controller = new dom.window.AbortController();
+  const disposers = [];
+  let change;
+  let registered = 0;
+  let otherDisposed = 0;
+  let throwOnce = true;
+  await activate({
+    signal: controller.signal,
+    track: (dispose) => disposers.push(dispose),
+    panels: {
+      register: () => {
+        registered += 1;
+        return () => {
+          if (throwOnce) {
+            throwOnce = false;
+            throw new Error("disposer failed");
+          }
+        };
+      },
+    },
+    session: {
+      getActive: () => null,
+      onChange: () => () => {
+        otherDisposed += 1;
+      },
+    },
+    storage: {
+      get: async () => ({ mobileEnabled: false }),
+      onChange: (listener) => {
+        change = listener;
+        return () => {};
+      },
+    },
+    backend: { invoke: async () => ({ sessions: [] }) },
+  });
+  change({ mobileEnabled: true });
+  assert.equal(registered, 1);
+  change({ mobileEnabled: false });
+  assert.equal(otherDisposed, 1);
+  change({ mobileEnabled: true });
+  assert.equal(registered, 2);
+  change({ mobileEnabled: false });
+  controller.abort();
+  for (const dispose of disposers) {
+    dispose();
+  }
+  dom.window.close();
+});
+
+test("mobile activate failure shows a retryable error and recovers", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (Linux; Android 14) Mobile",
+    configurable: true,
+  });
+  const controller = new dom.window.AbortController();
+  const disposers = [];
+  let change;
+  let fail = true;
+  let registered = 0;
+  await activate({
+    signal: controller.signal,
+    track: (dispose) => disposers.push(dispose),
+    panels: {
+      register: () => {
+        if (fail) {
+          throw new Error("activate failed");
+        }
+        registered += 1;
+        return () => {};
+      },
+    },
+    storage: {
+      get: async () => ({ mobileEnabled: false }),
+      onChange: (listener) => {
+        change = listener;
+        return () => {};
+      },
+    },
+    backend: { invoke: async () => ({ sessions: [] }) },
+  });
+  change({ mobileEnabled: true });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const error = document.querySelector(".pb-mobile-error");
+  assert.ok(error);
+  assert.equal(error.getAttribute("role"), "status");
+  assert.match(error.textContent, /加载失败/u);
+  fail = false;
+  error.querySelector(".pb-mobile-retry").click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(document.querySelector(".pb-mobile-error"), null);
+  assert.equal(registered, 1);
+  controller.abort();
+  for (const dispose of disposers) {
+    dispose();
+  }
+  dom.window.close();
+});
+
+test("watchMobileEnabled ignores aborted signals, recovers from read failures, and cleans up once", async () => {
+  const aborted = new AbortController();
+  aborted.abort();
+  let onChangeCalls = 0;
+  const cleanupAborted = await watchMobileEnabled(
+    {
+      onChange: () => {
+        onChangeCalls += 1;
+        throw new Error("should not subscribe");
+      },
+      get: async () => ({ mobileEnabled: true }),
+    },
+    aborted.signal,
+    () => {},
+  );
+  assert.equal(onChangeCalls, 0);
+  cleanupAborted();
+
+  const controller = new AbortController();
+  let listener;
+  let stopCalls = 0;
+  const applied = [];
+  const pending = watchMobileEnabled(
+    {
+      get: async () => {
+        throw new Error("settings unavailable");
+      },
+      onChange: (next) => {
+        listener = next;
+        return () => {
+          stopCalls += 1;
+        };
+      },
+    },
+    controller.signal,
+    (enabled, unavailable) => applied.push([enabled, unavailable]),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  listener({ mobileEnabled: true });
+  const cleanup = await pending;
+  assert.deepEqual(applied, [[true, false]]);
+  cleanup();
+  cleanup();
+  assert.equal(stopCalls, 1);
+
+  const retryController = new AbortController();
+  let getCalls = 0;
+  const retryApplied = [];
+  const retryCleanup = await watchMobileEnabled(
+    {
+      get: async () => {
+        getCalls += 1;
+        if (getCalls === 1) {
+          throw new Error("temporary failure");
+        }
+        return { mobileEnabled: true };
+      },
+      onChange: () => () => {},
+    },
+    retryController.signal,
+    (enabled, unavailable) => retryApplied.push([enabled, unavailable]),
+  );
+  assert.equal(getCalls, 2);
+  assert.deepEqual(retryApplied, [[true, false]]);
+  retryCleanup();
+});
+
+test("isMobileDevice treats the desktop shell as desktop and keeps iPadOS detection", () => {
+  const win = (userAgent, { touch = 0, ...extra } = {}) => ({
+    navigator: { userAgent, maxTouchPoints: touch },
+    ...extra,
+  });
+  assert.equal(
+    isMobileDevice(win("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")),
+    false,
+  );
+  assert.equal(
+    isMobileDevice(win("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", { touch: 5 })),
+    true,
+  );
+  assert.equal(
+    isMobileDevice(
+      win("Mozilla/5.0 (Linux; Android 14) Mobile", {
+        __CODEXHOST_DESKTOP_SHELL__: true,
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isMobileDevice(win("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", { touch: 10 })),
+    false,
+  );
+  assert.equal(
+    isMobileDevice(
+      win("Mozilla/5.0 (X11; Linux x86_64)", {
+        __codexhostAndroidHostSwitcher: { openHostSwitcher: () => {} },
+      }),
+    ),
+    true,
+  );
+});
+
+test("mobile disabled status is accessible, localized, and clears root inline styles", async () => {
+  const dom = createWorld();
+  Object.defineProperty(dom.window.navigator, "userAgent", {
+    value: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+    configurable: true,
+  });
+  const container = document.createElement("div");
+  container.style.height = "12px";
+  container.style.display = "block";
+  document.body.append(container);
+  const localeListeners = new Set();
+  const { api } = makeBoardApi(dom, snapshot(), { values: { mobileEnabled: false } });
+  api.locale = "zh-CN";
+  api.onLocaleChange = (listener) => {
+    localeListeners.add(listener);
+    return () => localeListeners.delete(listener);
+  };
+  const cleanup = await mount(container, api);
+  let status = container.querySelector(".pb-mobile-disabled");
+  assert.ok(status);
+  assert.equal(status.getAttribute("role"), "status");
+  assert.equal(status.getAttribute("aria-live"), "polite");
+  assert.match(status.textContent, /未在移动端启用/u);
+  assert.equal(container.style.height, "");
+  assert.equal(container.style.display, "");
+  for (const listener of localeListeners) {
+    listener("en");
+  }
+  status = container.querySelector(".pb-mobile-disabled");
+  assert.match(status.textContent, /disabled on mobile/u);
+  assert.equal(localeListeners.size, 1);
+  api.emitStorage({ mobileEnabled: true });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.ok(container.querySelector(".pb-root"));
+  assert.equal(container.style.height, "100%");
+  assert.equal(localeListeners.size, 2);
+  api.emitStorage({ mobileEnabled: false });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(container.style.height, "");
+  assert.equal(container.style.display, "");
+  assert.equal(localeListeners.size, 1);
+  api.emitStorage({ mobileEnabled: true });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(localeListeners.size, 2);
+  api.emitStorage({ mobileEnabled: false });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(localeListeners.size, 1);
+  cleanup();
+  assert.equal(localeListeners.size, 0);
+  dom.window.close();
+});
+
+test("board cleanup unsubscribes locale and color scheme listeners", async () => {
+  const dom = createWorld();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const { api } = makeBoardApi(dom, snapshot());
+  const localeListeners = new Set();
+  const schemeListeners = new Set();
+  api.onLocaleChange = (listener) => {
+    localeListeners.add(listener);
+    return () => localeListeners.delete(listener);
+  };
+  api.onColorSchemeChange = (listener) => {
+    schemeListeners.add(listener);
+    return () => schemeListeners.delete(listener);
+  };
+  const cleanup = await mountBoard(container, api);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(localeListeners.size, 1);
+  assert.equal(schemeListeners.size, 1);
+  cleanup();
+  assert.equal(localeListeners.size, 0);
+  assert.equal(schemeListeners.size, 0);
+  const shell = container.querySelector(".pb-root");
+  for (const listener of localeListeners) {
+    listener("en");
+  }
+  assert.equal(container.querySelector(".pb-root"), shell);
   dom.window.close();
 });

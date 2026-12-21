@@ -26,7 +26,7 @@ const THREAD_COLUMNS = [
   "first_user_message",
   "has_user_event",
 ];
-const ROW_LIMIT = 5000;
+const ROW_LIMIT = workerData.rowLimit + 1;
 
 let db;
 try {

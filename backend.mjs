@@ -5,14 +5,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { cleanTitle, expandHome } from "./shared/discover/common.mjs";
 import { discoverAll, probe, registry, unsupported } from "./shared/discover/index.mjs";
+import { compressSnapshot, encodeSnapshot } from "./snapshot-transport.mjs";
 
 const execFileAsync = promisify(execFile);
 
 const ASSET_BUDGET_BYTES = 512 * 1024;
 const MAX_ICON_BYTES = 64 * 1024;
-const SNAPSHOT_MAX_BYTES = 1800 * 1024;
-const META_BUDGET_BYTES = 512 * 1024;
-const TAIL_META_BUDGET_BYTES = 128 * 1024;
 const DISCOVERY_BUDGET_MS = 6500;
 const SNAPSHOT_BUDGET_MS = 8000;
 const PROBE_BUDGET_MS = 7000;
@@ -769,41 +767,32 @@ function sanitizeSession(item) {
   delete item.rolloutPath;
 }
 
-function snapshotByteLength(snapshot) {
-  return Buffer.byteLength(JSON.stringify(snapshot));
-}
-
-function trimWorkspaceEntry(item, sessionIdLimit) {
+function trimWorkspaceEntry(item) {
   const entry = item && typeof item === "object" ? item : {};
   return {
-    path: typeof entry.path === "string" ? entry.path.slice(0, 512) : String(entry.path || ""),
+    path: typeof entry.path === "string" ? entry.path : String(entry.path || ""),
     title: cleanTitle(typeof entry.title === "string" ? entry.title : "", 120),
-    workspaceId: typeof entry.workspaceId === "string" ? entry.workspaceId.slice(0, 128) : "",
+    workspaceId: typeof entry.workspaceId === "string" ? entry.workspaceId : "",
     createdAt: typeof entry.createdAt === "string" ? entry.createdAt.slice(0, 64) : "",
     updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt.slice(0, 64) : "",
-    sessionIds: Array.isArray(entry.sessionIds)
-      ? entry.sessionIds
-          .filter((id) => typeof id === "string")
-          .slice(0, sessionIdLimit)
-          .map((id) => id.slice(0, 256))
-      : [],
+    sessionIds: Array.isArray(entry.sessionIds) ? entry.sessionIds : [],
   };
 }
 
-function trimGroupEntry(item, memberLimit) {
+function trimGroupEntry(item) {
   const entry = item && typeof item === "object" ? item : {};
   const members = Array.isArray(entry.members) ? entry.members : [];
   const trimmed = {
-    roomId: typeof entry.roomId === "string" ? entry.roomId.slice(0, 256) : "",
+    roomId: typeof entry.roomId === "string" ? entry.roomId : "",
     title: cleanTitle(typeof entry.title === "string" ? entry.title : "", 120),
     avatar: typeof entry.avatar === "string" ? entry.avatar.slice(0, 80) : "mosaic",
     defaultCwd: typeof entry.defaultCwd === "string" ? entry.defaultCwd.slice(0, 2048) : "",
     updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt.slice(0, 64) : "",
     lastSeq: Number.isFinite(entry.lastSeq) ? entry.lastSeq : 0,
     pinned: entry.pinned === true,
-    members: members.slice(0, memberLimit).map((member) => {
+    members: members.map((member) => {
       const output = {
-        threadId: typeof member?.threadId === "string" ? member.threadId.slice(0, 256) : "",
+        threadId: typeof member?.threadId === "string" ? member.threadId : "",
         displayName: cleanTitle(
           typeof member?.displayName === "string" ? member.displayName : "",
           120,
@@ -827,231 +816,25 @@ function sanitizeMeta(meta) {
     return;
   }
   if (Array.isArray(meta.workspaces)) {
-    meta.workspaces = meta.workspaces.slice(0, 1000).map((item) => trimWorkspaceEntry(item, 1000));
+    meta.workspaces = meta.workspaces.map(trimWorkspaceEntry);
   }
   if (Array.isArray(meta.groups)) {
-    meta.groups = meta.groups.slice(0, 200).map((item) => trimGroupEntry(item, 100));
+    meta.groups = meta.groups.map(trimGroupEntry);
   }
   if (Array.isArray(meta.unsupported)) {
-    meta.unsupported = meta.unsupported.slice(0, 100).map((item) => ({
+    meta.unsupported = meta.unsupported.map((item) => ({
       ...item,
       reason: typeof item?.reason === "string" ? item.reason.slice(0, 300) : item?.reason,
     }));
   }
   if (Array.isArray(meta.registry)) {
-    meta.registry = meta.registry.slice(0, 200).map((item) => ({
+    meta.registry = meta.registry.map((item) => ({
       id: String(item?.id || "").slice(0, 128),
       name: String(item?.name || "").slice(0, 120),
       supported: Boolean(item?.supported),
       ...(typeof item?.reason === "string" ? { reason: item.reason.slice(0, 300) } : {}),
     }));
   }
-  if (Array.isArray(meta.incompleteSources)) {
-    meta.incompleteSources = meta.incompleteSources
-      .slice(0, 50)
-      .map((id) => String(id).slice(0, 128));
-  }
-}
-
-function pruneMetaTo(meta, targetBytes) {
-  const limits = [
-    [500, 500],
-    [200, 200],
-    [50, 50],
-    [10, 10],
-    [0, 0],
-  ];
-  for (const [workspaceLimit, sessionIdLimit] of limits) {
-    if (Buffer.byteLength(JSON.stringify(meta)) <= targetBytes) {
-      return;
-    }
-    meta.workspaces = Array.isArray(meta.workspaces)
-      ? meta.workspaces
-          .slice(0, workspaceLimit)
-          .map((item) => trimWorkspaceEntry(item, sessionIdLimit))
-      : [];
-    meta.groups = Array.isArray(meta.groups)
-      ? meta.groups
-          .slice(0, Math.min(workspaceLimit, 200))
-          .map((item) => trimGroupEntry(item, sessionIdLimit))
-      : [];
-  }
-  if (Buffer.byteLength(JSON.stringify(meta)) <= targetBytes) {
-    return;
-  }
-  meta.workspaces = [];
-  meta.groups = [];
-  meta.registry = [];
-  meta.unsupported = [];
-  meta.adapters = [];
-  meta.harnessIcons = {};
-  meta.roleAvatars = {};
-  meta.incompleteSources = [];
-}
-
-function sessionKeepPriority(session) {
-  const active = session.state === "running" || session.state === "waiting";
-  if (active) {
-    return 3;
-  }
-  if (session.hostPinned === true) {
-    return 2;
-  }
-  return 1;
-}
-
-function dropSessionsForBudget(snapshot, maxBytes) {
-  const sessions = snapshot.sessions;
-  const keyOf = (session) => session?.hostThreadId || session?.threadId || session?.nativeId || "";
-  const byId = buildAliasIndex(new Map(sessions.map((session, index) => [index, session])));
-  const parentOf = (session) =>
-    session.parentThreadId ? byId.get(session.parentThreadId) : undefined;
-  const keep = new Set();
-  for (const session of sessions) {
-    if (session.state === "running" || session.state === "waiting" || session.hostPinned === true) {
-      keep.add(session);
-    }
-  }
-  for (const session of [...keep]) {
-    let parent = parentOf(session);
-    let guard = 0;
-    while (parent && guard < 64) {
-      if (!keep.has(parent)) {
-        keep.add(parent);
-      }
-      parent = parentOf(parent);
-      guard += 1;
-    }
-  }
-  const children = new Map();
-  for (const session of sessions) {
-    if (!session.parentThreadId) {
-      continue;
-    }
-    const parent = parentOf(session);
-    const parentKey = parent ? keyOf(parent) : session.parentThreadId;
-    if (!parentKey) {
-      continue;
-    }
-    if (!children.has(parentKey)) {
-      children.set(parentKey, []);
-    }
-    children.get(parentKey).push(session);
-  }
-  const dropped = new Set();
-  const collectDrop = (session, ignoreKeep = false) => {
-    if (dropped.has(session)) {
-      return;
-    }
-    if (!ignoreKeep && keep.has(session)) {
-      return;
-    }
-    dropped.add(session);
-    const id = keyOf(session);
-    if (!id) {
-      return;
-    }
-    for (const child of children.get(id) || []) {
-      collectDrop(child, ignoreKeep);
-    }
-  };
-  let candidates = sessions
-    .filter((session) => !keep.has(session))
-    .sort((left, right) => (Number(left.updatedAtMs) || 0) - (Number(right.updatedAtMs) || 0));
-  while (snapshotByteLength(snapshot) > maxBytes && candidates.length) {
-    const batchSize = Math.max(1, Math.ceil(candidates.length * 0.1));
-    const before = dropped.size;
-    for (const session of candidates.slice(0, batchSize)) {
-      collectDrop(session, false);
-    }
-    if (dropped.size === before) {
-      break;
-    }
-    snapshot.sessions = snapshot.sessions.filter((session) => !dropped.has(session));
-    snapshot.meta.truncated = true;
-    candidates = candidates.filter((session) => !dropped.has(session));
-  }
-  if (snapshotByteLength(snapshot) <= maxBytes) {
-    return;
-  }
-  let keepList = snapshot.sessions
-    .slice()
-    .sort(
-      (left, right) =>
-        sessionKeepPriority(left) - sessionKeepPriority(right) ||
-        (Number(left.updatedAtMs) || 0) - (Number(right.updatedAtMs) || 0),
-    );
-  while (snapshotByteLength(snapshot) > maxBytes && keepList.length) {
-    const batchSize = Math.max(1, Math.ceil(keepList.length * 0.1));
-    const before = dropped.size;
-    for (const session of keepList.slice(0, batchSize)) {
-      collectDrop(session, true);
-    }
-    if (dropped.size === before) {
-      break;
-    }
-    snapshot.sessions = snapshot.sessions.filter((session) => !dropped.has(session));
-    snapshot.meta.truncated = true;
-    keepList = keepList.filter((session) => !dropped.has(session));
-  }
-}
-
-function fitSnapshot(snapshot) {
-  sanitizeMeta(snapshot.meta);
-  if (Buffer.byteLength(JSON.stringify(snapshot.meta)) > META_BUDGET_BYTES) {
-    pruneMetaTo(snapshot.meta, META_BUDGET_BYTES);
-    snapshot.meta.truncated = true;
-  }
-  if (snapshotByteLength(snapshot) <= SNAPSHOT_MAX_BYTES) {
-    return snapshot;
-  }
-  let prunedAssets = false;
-  for (const item of Object.values(snapshot.meta.harnessIcons || {})) {
-    if (item && Object.prototype.hasOwnProperty.call(item, "icon")) {
-      delete item.icon;
-      prunedAssets = true;
-    }
-  }
-  if (snapshot.meta.roleAvatars && Object.keys(snapshot.meta.roleAvatars).length) {
-    snapshot.meta.roleAvatars = {};
-    prunedAssets = true;
-  }
-  if (prunedAssets) {
-    snapshot.meta.truncated = true;
-  }
-  if (snapshotByteLength(snapshot) <= SNAPSHOT_MAX_BYTES) {
-    return snapshot;
-  }
-  if (Buffer.byteLength(JSON.stringify(snapshot.meta)) > TAIL_META_BUDGET_BYTES) {
-    pruneMetaTo(snapshot.meta, TAIL_META_BUDGET_BYTES);
-    snapshot.meta.truncated = true;
-  }
-  if (snapshotByteLength(snapshot) <= SNAPSHOT_MAX_BYTES) {
-    return snapshot;
-  }
-  dropSessionsForBudget(snapshot, SNAPSHOT_MAX_BYTES);
-  if (snapshotByteLength(snapshot) <= SNAPSHOT_MAX_BYTES) {
-    return snapshot;
-  }
-  pruneMetaTo(snapshot.meta, 32 * 1024);
-  snapshot.meta.truncated = true;
-  if (snapshotByteLength(snapshot) > SNAPSHOT_MAX_BYTES) {
-    snapshot.sessions = [];
-    snapshot.meta = {
-      truncated: true,
-      index: "adapters",
-      adapters: [],
-      unsupported: [],
-      registry: [],
-      workspaces: [],
-      workspaceRegistryAvailable: false,
-      harnessIcons: {},
-      roleAvatars: {},
-      incompleteSources: [],
-    };
-  }
-  snapshot.meta.truncated = true;
-  return snapshot;
 }
 
 function emptyWorkspaceRegistry() {
@@ -1074,7 +857,8 @@ export async function activate(ctx) {
   const pendingOpens = new Map();
   const recentOpenRequests = new Map();
   let snapshotInFlight = null;
-  let lastSnapshot = null;
+  const snapshotGenerations = [];
+  const SNAPSHOT_GENERATIONS = 4;
   let lastAliases = new Map();
   let seen = {};
   let seenWriteQueue = Promise.resolve();
@@ -1359,7 +1143,7 @@ export async function activate(ctx) {
       threadMappings,
       delegationParents,
       activity,
-      groupRooms,
+      groupRoomsRead,
       projectlessRoot,
     ] = await Promise.all([
         discoverAll({
@@ -1391,7 +1175,7 @@ export async function activate(ctx) {
         withTimeout(
           Promise.resolve().then(() => readGroupRooms(ctx.dataDir)),
           META_READ_TIMEOUT_MS,
-          [],
+          null,
         ),
         withTimeout(
           Promise.resolve().then(() => readProjectlessRoot(hostDataDir, home)),
@@ -1399,6 +1183,7 @@ export async function activate(ctx) {
           path.join(home, "Documents", "Codex"),
         ),
       ]);
+    const groupRooms = groupRoomsRead ?? [];
     const records = new Map();
     for (const item of discovered.sessions) {
       if (!records.has(item.id)) {
@@ -1486,24 +1271,59 @@ export async function activate(ctx) {
         workspaceRegistryAvailable: workspaceRegistry.available,
         harnessIcons: harnessPresentations,
         roleAvatars: roleAvatarIcons,
-        incompleteSources: discovered.unfinished || [],
+        incompleteSources: [
+          ...new Set([
+            ...(discovered.unfinished || []),
+            ...discovered.sources
+              .filter((source) => source.error || source.limited)
+              .map((source) => source.adapter),
+            ...(groupRoomsRead === null ? ["groups"] : []),
+          ]),
+        ],
       },
     };
-    lastSnapshot = fitSnapshot(snapshot);
-    return lastSnapshot;
+    sanitizeMeta(snapshot.meta);
+    const encoded = encodeSnapshot(snapshot);
+    snapshotGenerations.unshift(encoded);
+    if (snapshotGenerations.length > SNAPSHOT_GENERATIONS) {
+      snapshotGenerations.length = SNAPSHOT_GENERATIONS;
+    }
+    return encoded;
   }
 
-  ctx.handle("board.snapshot", async () => {
-    if (snapshotInFlight) {
-      return snapshotInFlight;
+  function snapshotReply(generation, params) {
+    if (!generation) {
+      return null;
     }
-    snapshotInFlight = buildSnapshot().finally(() => {
-      snapshotInFlight = null;
-    });
-    return snapshotInFlight;
+    if (params?.encoding === "gzip") {
+      generation.gzip ??= compressSnapshot(generation);
+      return generation.gzip.head;
+    }
+    return generation.head;
+  }
+
+  ctx.handle("board.snapshot", async (params) => {
+    if (!snapshotInFlight) {
+      snapshotInFlight = buildSnapshot().finally(() => {
+        snapshotInFlight = null;
+      });
+    }
+    return snapshotReply(await snapshotInFlight, params);
   });
 
-  ctx.handle("board.cachedSnapshot", async () => lastSnapshot);
+  ctx.handle("board.cachedSnapshot", (params) => snapshotReply(snapshotGenerations[0], params));
+
+  ctx.handle("board.snapshotChunk", ({ snapshotId, index } = {}) => {
+    if (typeof snapshotId !== "string" || !Number.isInteger(index) || index < 1) {
+      throw new Error("Invalid board snapshot chunk request");
+    }
+    const generation = snapshotGenerations
+      .flatMap((snapshot) => [
+        snapshot, ...(snapshot.gzip ? [snapshot.gzip] : []),
+      ])
+      .find((snapshot) => snapshot.head.snapshotId === snapshotId);
+    return generation?.chunks[index] ?? null;
+  });
 
   ctx.handle("board.summary", async () => {
     const settings = await withTimeout(

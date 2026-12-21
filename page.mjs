@@ -5,6 +5,7 @@ import {
   effectiveProjectKey,
   filterSessions,
   groupSessions,
+  indexWorkspaceMemberships,
   isRegisteredWorkspace,
   workspaceForSession,
   isProjectlessCwd,
@@ -35,6 +36,9 @@ import {
   searchIcon,
   slidersIcon,
 } from "./shared/icons.mjs";
+import { createRowWindow, WINDOW_THRESHOLD } from "./shared/row-window.mjs";
+import { readBoardSnapshot, snapshotRequestParams } from "./shared/snapshot.mjs";
+import { isMobileDevice, watchMobileEnabled } from "./shared/mobile.mjs";
 
 const DEFAULTS = {
   view: "workspace",
@@ -275,11 +279,17 @@ class ProjectBoard {
     this.desktopReadOnly = api.hostTarget === "desktop";
     this.sessions = [];
     this.meta = null;
+    this.workspaceMemberships = new Map();
     this.query = "";
     this.searchOpen = false;
+    this.searchCollapsedChildren = new Set();
+    this.searchCollapsedSections = new Set();
+    this.searchComposing = false;
+    this.treeFilterSignature = "";
     this.searchFocusGuard = false;
     this.rowTipTimer = 0;
     this.collapsedSections = new Set();
+    this.detachedIds = new Set();
     this.popover = null;
     this.groupMenu = null;
     this.expandedColumns = new Set();
@@ -315,6 +325,7 @@ class ProjectBoard {
     this.pendingStructureLoad = false;
     this.viewFreeze = new Map();
     this.rowCrawlStops = new Set();
+    this.rowWindows = new Set();
     this.assetUrls = new Map();
     this.loadToken = 0;
     this.loadPromise = null;
@@ -324,12 +335,23 @@ class ProjectBoard {
     this.toastTimer = 0;
     this.saveTimer = 0;
     this.saveQueue = Promise.resolve();
+    this.prefsDirty = false;
+    this.abortHandler = null;
+    this.valuesSeq = 0;
+    this.pendingPrefsWrites = 0;
+    this.stopLocaleWatch = null;
+    this.stopSchemeWatch = null;
     this.savedBoardPrefsValues = [];
     this.demoSessions = buildDemoSessions();
     this.t = extendedMessages(this.locale);
   }
 
   async start() {
+    if (this.api.signal?.aborted) {
+      return;
+    }
+    this.abortHandler = () => this.cleanup();
+    this.api.signal?.addEventListener("abort", this.abortHandler, { once: true });
     this.root.style.height = "100%";
     this.root.style.width = "100%";
     this.root.style.display = "flex";
@@ -338,7 +360,23 @@ class ProjectBoard {
     if (this.root.parentElement) {
       this.root.parentElement.style.minHeight = "0";
     }
+    this.shell = el("div", "pb-root");
+    this.shell.dataset.scheme = this.hostScheme();
+    this.shell.inert = true;
+    this.shell.setAttribute("aria-busy", "true");
+    this.root.append(this.shell);
+    this.buildShell();
+    // Start both reads together. The frame is already visible while settings arrive.
+    const cachedSnapshot = this.api.backend
+      .invoke("board.cachedSnapshot", snapshotRequestParams())
+      .catch(() => null);
     this.values = await this.api.storage.get().catch(() => ({}));
+    if (this.disposed || this.api.signal?.aborted) {
+      if (!this.disposed) {
+        this.cleanup();
+      }
+      return;
+    }
     this.prefs = normalizePrefs(parsePrefs(this.values?.boardPrefs));
     this.workspaceAssignments = new Map(Object.entries(this.prefs.workspaceAssignments));
     for (const [id, at] of this.api.viewedThreads || []) {
@@ -369,10 +407,9 @@ class ProjectBoard {
     } catch {
       this.observedTreeStates = new Map();
     }
-    this.shell = el("div", "pb-root");
-    this.shell.dataset.scheme = this.hostScheme();
-    this.root.append(this.shell);
     this.buildShell();
+    this.shell.inert = false;
+    this.shell.removeAttribute("aria-busy");
     this.bind();
     const stopThreadTree = this.api.threadTree?.onChange?.((tree) => this.scheduleThreadTree(tree));
     if (typeof stopThreadTree === "function") {
@@ -388,19 +425,27 @@ class ProjectBoard {
         void this.load();
       }
     });
-    await this.loadCached();
+    await this.loadCached(cachedSnapshot);
+    if (this.disposed || this.api.signal?.aborted) {
+      if (!this.disposed) {
+        this.cleanup();
+      }
+      return;
+    }
     this.renderAll();
     // Do not hold the host panel open while discovery scans every adapter.
     // The cached snapshot (when available) is already rendered above; a full
     // refresh can fill in the board after the panel has become interactive.
     void this.load();
+    if (this.disposed || this.api.signal?.aborted) {
+      return;
+    }
     this.timer = window.setInterval(() => {
       if (!document.hidden && !this.drag) {
         this.load();
       }
     }, 10000);
     this.startStatusObserver();
-    this.api.signal.addEventListener("abort", () => this.cleanup(), { once: true });
   }
 
   startStatusObserver() {
@@ -590,8 +635,9 @@ class ProjectBoard {
       const statusChanged = this.applySidebarStatusHints();
       const pinsChanged = this.applySidebarPins();
       const workspacesChanged = this.applySidebarWorkspaceHints();
+      const parentsChanged = this.applySidebarParentHints();
       const titlesChanged = this.applySidebarTitles();
-      if (statusChanged || pinsChanged || workspacesChanged || titlesChanged) {
+      if (statusChanged || pinsChanged || workspacesChanged || parentsChanged || titlesChanged) {
         this.renderStats();
         this.renderBoardPreservingScroll();
       }
@@ -611,18 +657,33 @@ class ProjectBoard {
   }
 
   cleanup() {
+    if (this.disposed) {
+      return;
+    }
     this.disposed = true;
+    if (this.abortHandler && this.api.signal) {
+      this.api.signal.removeEventListener("abort", this.abortHandler);
+      this.abortHandler = null;
+    }
     this.loadToken += 1;
     this.loadPromise = null;
     this.stopActivityWatch?.();
     this.stopActivityWatch = null;
+    const stopStorageWatch = this.stopStorageWatch;
+    this.stopStorageWatch = null;
+    this.stopLocaleWatch?.();
+    this.stopLocaleWatch = null;
+    this.stopSchemeWatch?.();
+    this.stopSchemeWatch = null;
     this.clearPinnedRowDrag();
     this.cancelBoardPan?.();
     this.statusObserver?.disconnect();
     this.schemeObserver?.disconnect();
     window.clearTimeout(this.statusRefreshTimer);
     window.clearTimeout(this.loadTimer);
+    window.clearTimeout(this.searchTimer);
     this.stopRowCrawls();
+    this.disposeRowWindows();
     window.clearInterval(this.timer);
     window.clearTimeout(this.toastTimer);
     window.clearTimeout(this.emptyStatusConfirmTimer);
@@ -646,7 +707,16 @@ class ProjectBoard {
       window.clearTimeout(timer);
     }
     this.groupPinTimers.clear();
-    this.flushPrefs();
+    if (this.prefsDirty) {
+      this.flushPrefs();
+    }
+    if (stopStorageWatch) {
+      if (this.pendingPrefsWrites > 0) {
+        this.saveQueue.then(stopStorageWatch, stopStorageWatch);
+      } else {
+        stopStorageWatch();
+      }
+    }
     this.hideTip();
     this.shell?.remove();
   }
@@ -658,6 +728,7 @@ class ProjectBoard {
   }
 
   buildShell() {
+    this.disposeRowWindows();
     this.t = extendedMessages(this.locale);
     this.shell.replaceChildren();
     this.shell.style.setProperty("--pb-row-h", `${this.prefs.rowHeight}px`);
@@ -744,22 +815,26 @@ class ProjectBoard {
     this.toastNode.hidden = true;
     this.shell.append(this.toastNode);
 
-    this.searchInput.addEventListener("input", () => {
-      this.query = this.searchInput.value;
-      this.updateSearchUi();
-      this.renderStats();
-      this.renderBoard();
+    this.searchInput.addEventListener("input", (event) => {
+      if (event.isComposing || this.searchComposing) {
+        return;
+      }
+      this.scheduleSearchApply();
+    });
+    this.searchInput.addEventListener("compositionstart", () => {
+      this.searchComposing = true;
+      window.clearTimeout(this.searchTimer);
+      this.searchTimer = 0;
+    });
+    this.searchInput.addEventListener("compositionend", () => {
+      this.searchComposing = false;
+      this.scheduleSearchApply();
     });
     clearSearch.addEventListener("pointerdown", (event) => {
       event.preventDefault();
     });
     clearSearch.addEventListener("click", () => {
-      this.query = "";
-      this.searchInput.value = "";
-      this.updateSearchUi();
-      this.renderStats();
-      this.renderBoard();
-      this.searchInput.focus();
+      this.clearSearchInput();
     });
     this.searchInput.addEventListener("blur", () => {
       if (this.searchFocusGuard) {
@@ -773,11 +848,7 @@ class ProjectBoard {
     this.searchInput.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
         this.searchOpen = false;
-        this.query = "";
-        this.searchInput.value = "";
-        this.updateSearchUi();
-        this.renderStats();
-        this.renderBoard();
+        this.clearSearchInput({ focus: false });
       }
     });
     this.updateHeaderButtons();
@@ -796,20 +867,48 @@ class ProjectBoard {
     this.buttons.search.setAttribute("aria-expanded", String(this.searchOpen));
   }
 
-  setActivityOnly(enabled, options = {}) {
-    if (enabled && !this.prefs.activityOnly) {
-      this.activityTypeBackup = {
-        onlyPinned: this.prefs.onlyPinned,
-        onlyGroups: this.prefs.onlyGroups,
-        onlyRegular: this.prefs.onlyRegular,
-      };
-      this.prefs.onlyPinned = false;
-      this.prefs.onlyGroups = false;
-      this.prefs.onlyRegular = false;
-    } else if (!enabled && this.activityTypeBackup) {
-      Object.assign(this.prefs, this.activityTypeBackup);
-      this.activityTypeBackup = null;
+  clearSearchCollapseState() {
+    this.searchCollapsedChildren.clear();
+    this.searchCollapsedSections.clear();
+  }
+
+  applySearch() {
+    this.clearSearchCollapseState();
+    this.query = this.searchInput.value;
+    this.updateSearchUi();
+    const columns = this.renderStats();
+    this.renderBoard(columns);
+  }
+
+  scheduleSearchApply() {
+    window.clearTimeout(this.searchTimer);
+    if (!this.searchInput.value) {
+      this.searchTimer = 0;
+      this.applySearch();
+      return;
     }
+    this.searchTimer = window.setTimeout(() => {
+      this.searchTimer = 0;
+      this.applySearch();
+    }, 250);
+  }
+
+  clearSearchInput(options = {}) {
+    window.clearTimeout(this.searchTimer);
+    this.searchTimer = 0;
+    this.searchComposing = false;
+    this.clearSearchCollapseState();
+    this.query = "";
+    this.searchInput.value = "";
+    this.updateSearchUi();
+    this.renderStats();
+    this.renderBoard();
+    if (options.focus !== false) {
+      this.searchInput.focus();
+    }
+  }
+
+  setActivityOnly(enabled, options = {}) {
     this.prefs.activityOnly = enabled;
     if (options.save !== false) {
       this.savePrefs();
@@ -921,14 +1020,20 @@ class ProjectBoard {
   }
 
   bind() {
-    this.api.onLocaleChange((locale) => {
+    this.stopLocaleWatch = this.api.onLocaleChange?.((locale) => {
+      if (this.disposed || !this.shell) {
+        return;
+      }
       this.locale = locale;
       this.buildShell();
       this.renderAll();
-    });
-    this.api.onColorSchemeChange((scheme) => {
+    }) || null;
+    this.stopSchemeWatch = this.api.onColorSchemeChange?.((scheme) => {
+      if (this.disposed || !this.shell) {
+        return;
+      }
       this.shell.dataset.scheme = scheme || this.hostScheme();
-    });
+    }) || null;
     if (!this.api.onColorSchemeChange && typeof MutationObserver === "function") {
       const body = document.body;
       this.schemeObserver = new MutationObserver(() => {
@@ -971,7 +1076,7 @@ class ProjectBoard {
       },
       { signal: this.api.signal },
     );
-    this.api.storage.onChange((values) => {
+    this.stopStorageWatch = this.api.storage.onChange((values) => {
       if (!values || typeof values !== "object") {
         return;
       }
@@ -981,7 +1086,11 @@ class ProjectBoard {
       ) {
         return;
       }
+      this.valuesSeq += 1;
       this.values = values;
+      if (this.disposed) {
+        return;
+      }
       const next = normalizePrefs(parsePrefs(values.boardPrefs));
       const nextJson = JSON.stringify(next);
       const currentJson = JSON.stringify(this.prefs);
@@ -1057,10 +1166,14 @@ class ProjectBoard {
     document.addEventListener("pointerup", this.onPointerUp, { signal: this.api.signal });
   }
 
-  async loadCached() {
+  async loadCached(pending) {
     try {
-      const snapshot = await this.api.backend.invoke("board.cachedSnapshot");
-      if (snapshot && Array.isArray(snapshot.sessions)) {
+      const isCurrent = () => !this.disposed && !this.api.signal.aborted;
+      let snapshot = await pending;
+      if (snapshot?.snapshotId) {
+        snapshot = await readBoardSnapshot(this.api.backend, snapshot, isCurrent);
+      }
+      if (isCurrent() && Array.isArray(snapshot?.sessions)) {
         this.applySnapshot(snapshot);
       }
     } catch {
@@ -1175,6 +1288,7 @@ class ProjectBoard {
 
   applySnapshot(snapshot) {
     this.meta = snapshot?.meta || null;
+    this.workspaceMemberships = indexWorkspaceMemberships(this.workspaces());
     this.sessions = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
     this.augmentGroupSessions();
     const incomplete =
@@ -1480,8 +1594,12 @@ class ProjectBoard {
     const token = ++this.loadToken;
     try {
       const hadBoard = Boolean(this.loaded && this.lastColumns?.length);
-      const snapshot = await this.api.backend.invoke("board.snapshot");
-      if (this.disposed || token !== this.loadToken) {
+      const isCurrent = () => !this.disposed && !this.api.signal.aborted && token === this.loadToken;
+      let snapshot = await this.api.backend.invoke("board.snapshot", snapshotRequestParams());
+      if (snapshot?.snapshotId) {
+        snapshot = await readBoardSnapshot(this.api.backend, snapshot, isCurrent);
+      }
+      if (!isCurrent()) {
         return;
       }
       this.applySnapshot(snapshot);
@@ -1552,9 +1670,11 @@ class ProjectBoard {
       if (!id || !snapshot.nodes[id]) {
         continue;
       }
-      const parent = Object.hasOwn(snapshot.parents || {}, id)
-        ? snapshot.parents[id]
-        : "";
+      const parent = this.detachedIds.has(id)
+        ? ""
+        : Object.hasOwn(snapshot.parents || {}, id)
+          ? snapshot.parents[id]
+          : "";
       if ((session.parentThreadId || "") !== parent) {
         session.parentThreadId = parent;
         changed = true;
@@ -1981,7 +2101,8 @@ class ProjectBoard {
         }
       }
       const duplicated = rowCount > 1;
-      const naturalPath = workspaceForSession(session, workspaces)?.path || session.cwd || "";
+      const naturalPath = workspaceForSession(session, workspaces, this.workspaceMemberships)?.path ||
+        session.cwd || "";
       const setAssignment = (path) => {
         if (!id) {
           return;
@@ -2097,6 +2218,68 @@ class ProjectBoard {
       );
       if (group && group.title !== title) {
         group.title = title;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  applySidebarParentHints() {
+    const sidebar = document.querySelector('[data-cx-region="sidebar"]');
+    if (!sidebar) {
+      return false;
+    }
+    const workspaceRows = [];
+    const recentRows = [];
+    for (const row of sidebar.querySelectorAll("[data-row-key]")) {
+      if (row.closest("[data-sidebar-pinned]")) {
+        continue;
+      }
+      const key = row.getAttribute("data-row-key") || "";
+      if (key.startsWith("recent:")) {
+        recentRows.push(row);
+        continue;
+      }
+      if (!key.startsWith("session:") && !key.startsWith("linked:")) {
+        continue;
+      }
+      const group = row.closest("[data-sidebar-group]");
+      if (!group || !group.getAttribute("data-sidebar-group")) {
+        continue;
+      }
+      workspaceRows.push(row);
+    }
+    // Workspace rows are the primary tree projection; the flat list only has
+    // recent rows, so fall back to them when no workspace row is rendered.
+    const primaryRows = workspaceRows.length ? workspaceRows : recentRows;
+    let hasRows = false;
+    const roots = new Set();
+    for (const row of primaryRows) {
+      const id = this.sessionIdFromRow(row);
+      if (!id) {
+        continue;
+      }
+      hasRows = true;
+      if (row.getAttribute("data-thread-depth") === "0") {
+        roots.add(id);
+      } else {
+        roots.delete(id);
+      }
+    }
+    if (hasRows) {
+      this.detachedIds = roots;
+    }
+    let changed = false;
+    for (const session of this.sessions) {
+      if (session.isGroup || session.groupMember) {
+        continue;
+      }
+      const aliases = [session.hostThreadId, session.threadId, session.nativeId, session.id];
+      if (
+        aliases.some((id) => typeof id === "string" && this.detachedIds.has(id)) &&
+        session.parentThreadId
+      ) {
+        session.parentThreadId = "";
         changed = true;
       }
     }
@@ -2374,7 +2557,7 @@ class ProjectBoard {
     const pinned = session.hostPinned === true;
     const run = async (action, successToast) => {
       this.closeGroupMenu();
-      if (!roomId) {
+      if (!roomId || !anchor?.isConnected) {
         this.showToast(this.t.groupMenuUnavailable);
         return;
       }
@@ -2440,6 +2623,7 @@ class ProjectBoard {
     }, true);
     this.shell.append(menu);
     this.groupMenu = menu;
+    this.groupMenuAnchor = anchor;
     const rect = anchor.getBoundingClientRect();
     const width = 200;
     menu.style.top = `${Math.min(window.innerHeight - 140, rect.bottom + 6)}px`;
@@ -2449,6 +2633,7 @@ class ProjectBoard {
   closeGroupMenu() {
     this.groupMenu?.remove();
     this.groupMenu = null;
+    this.groupMenuAnchor = null;
   }
 
   renderAll(options = {}) {
@@ -2459,6 +2644,7 @@ class ProjectBoard {
     this.applySidebarStatusHints();
     this.applySidebarWorkspaceHints();
     this.applySidebarPins();
+    this.applySidebarParentHints();
     this.applySidebarTitles();
     const columns = this.renderStats();
     if (options.preserveScroll && this.lastColumns?.length) {
@@ -2518,16 +2704,23 @@ class ProjectBoard {
   }
 
   boardSettings(overrides) {
-    return Object.assign(
+    const settings = Object.assign(
       {},
       this.prefs,
       {
         workspaces: this.workspaces(),
+        workspaceMemberships: this.workspaceMemberships,
         pinnedOrder: this.sidebarPinOrder,
         projectlessRoot: this.projectlessRoot(),
       },
       overrides || {},
     );
+    if (settings.activityOnly) {
+      settings.onlyPinned = false;
+      settings.onlyGroups = false;
+      settings.onlyRegular = false;
+    }
+    return settings;
   }
 
   renderStats() {
@@ -2540,7 +2733,8 @@ class ProjectBoard {
       this.metaNode.title = "";
       return;
     }
-    const rows = this.visibleSessions();
+    const searching = this.query.trim() !== "";
+    const matchCount = searching ? this.visibleSessions().length : 0;
     const now = Date.now();
     const columns = groupSessions(this.sessions, this.boardSettings(), this.query, now);
     const stats = { total: 0, running: 0, waiting: 0, unread: 0 };
@@ -2587,8 +2781,8 @@ class ProjectBoard {
 
     this.metaNode.replaceChildren();
     const meta = [`${columns.length} ${this.t.metaProjects}`];
-    if (this.query.trim() !== "") {
-      meta.push(`${rows.length} ${this.t.metaMatches}`);
+    if (searching) {
+      meta.push(`${matchCount} ${this.t.metaMatches}`);
     }
     if (this.desktopReadOnly) {
       meta.push(this.t.desktopReadOnly);
@@ -2606,7 +2800,12 @@ class ProjectBoard {
       detail.push(this.t.truncatedHint);
     }
     if (Array.isArray(this.meta?.incompleteSources) && this.meta.incompleteSources.length) {
-      detail.push(`${this.t.incompleteSources}: ${this.meta.incompleteSources.join(", ")}`);
+      this.metaNode.append(document.createTextNode(` · ${this.t.incompleteSources}`));
+      const sources = this.meta.incompleteSources.map((id) => {
+        const limit = this.meta.adapters?.find((item) => item.adapter === id && item.limited)?.limit;
+        return limit ? `${harnessName(id)} (${this.t.sourceRowLimit(limit)})` : harnessName(id);
+      });
+      detail.push(`${this.t.incompleteSources}: ${sources.join(", ")}`);
     }
     if (this.demoStates) {
       detail.push(this.t.demo);
@@ -2633,7 +2832,10 @@ class ProjectBoard {
     }
     const list = board?.querySelector(".pb-list-card");
     const listScroll = list?.scrollTop || 0;
-    this.renderBoard(columns);
+    this.renderBoard(columns, { left, scrolls, listScroll });
+  }
+
+  restoreBoardScroll({ left, scrolls, listScroll }) {
     const next = this.boardNode;
     if (!next) {
       return;
@@ -2651,12 +2853,26 @@ class ProjectBoard {
     }
   }
 
-  renderBoard(columns) {
+  renderBoard(columns, scroll) {
     if (this.disposed || !this.boardNode) {
       return;
     }
+    this.closeGroupMenu();
+    const treeFilterSignature = this.hasTreeFilter()
+      ? JSON.stringify([
+          this.query,
+          this.prefs.status,
+          this.prefs.statuses,
+          this.prefs.activityOnly === true,
+        ])
+      : "";
+    if (treeFilterSignature !== this.treeFilterSignature) {
+      this.treeFilterSignature = treeFilterSignature;
+      this.clearSearchCollapseState();
+    }
     this.hideTip();
     this.stopRowCrawls();
+    this.disposeRowWindows();
     this.boardNode.replaceChildren();
     if (this.error) {
       this.renderZero(this.error, this.t.refresh, () => this.load());
@@ -2669,6 +2885,7 @@ class ProjectBoard {
       this.applyPersistedWorkspaceAssignments();
       this.applySidebarWorkspaceHints();
       this.applySidebarPins();
+      this.applySidebarParentHints();
       columns = groupSessions(this.sessions, this.boardSettings(), this.query, Date.now());
     }
     if (!columns.length) {
@@ -2676,6 +2893,7 @@ class ProjectBoard {
       const empty = !this.sessions.length;
       if (searching) {
         const clear = () => {
+          this.clearSearchCollapseState();
           this.query = "";
           this.searchInput.value = "";
           this.updateSearchUi();
@@ -2732,12 +2950,18 @@ class ProjectBoard {
     this.columnLabels = new Map(columns.map((column) => [column.key, this.columnTitle(column)]));
     if (this.prefs.view === "list") {
       this.renderList(columns[0]);
-      return;
+    } else {
+      this.boardNode.style.setProperty("--pb-col-w", `${this.prefs.columnWidth}px`);
+      this.boardNode.style.setProperty("--pb-row-h", `${this.prefs.rowHeight}px`);
+      for (const [index, column] of columns.entries()) {
+        this.boardNode.append(this.renderColumn(column, index, column.total));
+      }
     }
-    this.boardNode.style.setProperty("--pb-col-w", `${this.prefs.columnWidth}px`);
-    this.boardNode.style.setProperty("--pb-row-h", `${this.prefs.rowHeight}px`);
-    for (const [index, column] of columns.entries()) {
-      this.boardNode.append(this.renderColumn(column, index, column.total));
+    if (scroll) {
+      this.restoreBoardScroll(scroll);
+    }
+    for (const rows of this.rowWindows) {
+      rows.update();
     }
   }
 
@@ -2745,49 +2969,164 @@ class ProjectBoard {
     const shell = el("div", "pb-list-shell");
     const card = el("div", "pb-list-card");
     const list = el("div", "pb-list");
+    const windowed = this.rowWindow(card);
     for (const section of column.sections || []) {
-      if (
-        this.prefs.showOlder === false &&
-        this.prefs.filter !== "onlyArchived" &&
-        section.id === "older"
-      ) {
-        continue;
+      if (this.showSection(section)) {
+        const wrapper = el("div", "pb-list-sec");
+        this.renderSection(wrapper, column.key, section, section.rows, windowed, true);
+        list.append(wrapper);
       }
-      const collapsed = this.isSectionCollapsed(column.key, section.id);
-      const sec = el("div", "pb-list-sec");
-      const head = el(
-        "div",
-        collapsed ? "pb-sec pb-list-sec-head pb-sec-collapsed" : "pb-sec pb-list-sec-head",
-      );
-      head.setAttribute("role", "button");
-      head.setAttribute("tabindex", "0");
-      head.setAttribute("aria-expanded", String(!collapsed));
-      head.append(el("span", "pb-sec-dot"));
-      head.append(el("span", "pb-sec-label", this.sectionText(section.id, section.rows[0])));
-      head.append(this.sectionChevron(collapsed));
-      head.append(el("span", "pb-sec-rule"));
-      head.append(el("span", "pb-sec-count", String(section.rows.length)));
-      const rowsWrap = el("div", "pb-sec-rows");
-      rowsWrap.hidden = collapsed;
-      for (const row of section.rows) {
-        rowsWrap.append(this.renderSessionBlock(row, 0, section.id));
-      }
-      const onToggle = () => {
-        this.toggleSection(column.key, section.id, head, rowsWrap);
-      };
-      head.addEventListener("click", onToggle);
-      head.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onToggle();
-        }
-      });
-      sec.append(head, rowsWrap);
-      list.append(sec);
     }
     card.append(list);
     shell.append(card);
     this.boardNode.append(shell);
+  }
+
+  rowWindow(scroller) {
+    const windowed = createRowWindow(
+      scroller,
+      (entry) => entry.more
+        ? this.renderMoreChildren(entry.session)
+        : this.renderSessionBlock(entry.session, entry.depth, entry.sectionId, false),
+      (node) => {
+        if (this.groupMenuAnchor && node.contains(this.groupMenuAnchor)) {
+          this.closeGroupMenu();
+        }
+        this.hideTip();
+        this.stopRowCrawls();
+      },
+      () => this.pinnedRowDrag?.sourceRow,
+    );
+    this.rowWindows.add(windowed);
+    return windowed;
+  }
+
+  disposeRowWindows() {
+    for (const windowed of this.rowWindows) {
+      windowed.dispose();
+    }
+    this.rowWindows.clear();
+  }
+
+  showSection(section) {
+    return Boolean(this.query.trim()) || section.id !== "older" || this.prefs.showOlder !== false ||
+      this.prefs.filter === "onlyArchived";
+  }
+
+  renderSection(container, columnKey, section, rows, windowed, list, onChange) {
+    const collapsed = this.isSectionCollapsed(columnKey, section.id);
+    const head = el("div", list ? "pb-sec pb-list-sec-head" : "pb-sec");
+    head.classList.toggle("pb-sec-collapsed", collapsed);
+    head.setAttribute("role", "button");
+    head.setAttribute("tabindex", "0");
+    head.setAttribute("aria-expanded", String(!collapsed));
+    head.append(el("span", "pb-sec-dot"));
+    head.append(el("span", "pb-sec-label", this.sectionText(section.id, rows[0])));
+    head.append(this.sectionChevron(collapsed));
+    head.append(el("span", "pb-sec-rule"));
+    head.append(el("span", "pb-sec-count", String(section.rows.length)));
+
+    const holder = el("div", "pb-sec-rows");
+    holder.hidden = collapsed;
+    const counts = { shown: 0 };
+    const populate = () => {
+      windowed.clear(holder);
+      holder.replaceChildren();
+      counts.shown = 0;
+      if (holder.hidden) {
+        return;
+      }
+      const entries = this.sectionEntries(rows, section.id);
+      counts.shown = entries.reduce(
+        (count, entry) => count + Number(!entry.more && !entry.session.pinCopy), 0,
+      );
+      // The recursive markup for small sections is bounded even when children are folded.
+      const pending = rows.slice();
+      let size = 0;
+      while (pending.length && size <= WINDOW_THRESHOLD) {
+        const row = pending.pop();
+        size += 1;
+        for (const child of row.children || []) {
+          pending.push(child);
+        }
+      }
+      if (size > WINDOW_THRESHOLD) {
+        windowed.set(holder, entries);
+      } else {
+        for (const row of rows) {
+          holder.append(this.renderSessionBlock(row, 0, section.id));
+        }
+      }
+    };
+    populate();
+    const onToggle = () => {
+      const scroller = holder.closest(".pb-col-body, .pb-list-card");
+      let anchor = null;
+      if (scroller && scroller.clientHeight > 0) {
+        const scrollerTop = scroller.getBoundingClientRect().top;
+        const headRect = head.getBoundingClientRect();
+        if (headRect.bottom <= scrollerTop + 1) {
+          anchor = {
+            scroller,
+            scrollTop: scroller.scrollTop,
+            height: holder.hidden ? 0 : holder.getBoundingClientRect().height,
+          };
+        }
+      }
+      this.toggleSection(columnKey, section.id, head, holder);
+      populate();
+      onChange?.();
+      windowed.update();
+      if (anchor) {
+        const nextHeight = holder.hidden ? 0 : holder.getBoundingClientRect().height;
+        anchor.scroller.scrollTop = Math.max(
+          0,
+          anchor.scrollTop + nextHeight - anchor.height,
+        );
+        windowed.update();
+      }
+    };
+    head.addEventListener("click", onToggle);
+    head.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        onToggle();
+      }
+    });
+    container.append(head, holder);
+    return counts;
+  }
+
+  sectionEntries(rows, sectionId) {
+    const coarse = window.matchMedia?.("(pointer: coarse)").matches;
+    const height = coarse ? Math.max(this.prefs.rowHeight, 40) : this.prefs.rowHeight;
+    const entries = [];
+    let top = 0;
+    const add = (session, depth, more = false) => {
+      const end = top + (more ? 27 : height);
+      entries.push({ session, depth, sectionId: depth ? "" : sectionId, more, top, end });
+      top = end;
+    };
+    const visit = (session, depth) => {
+      add(session, depth);
+      if (!this.childrenExpanded(session)) {
+        return;
+      }
+      const children = session.children;
+      const limit = this.hasTreeFilter() || this.expandedChildLists.has(session.id)
+        ? children.length
+        : Math.min(5, children.length);
+      for (let index = 0; index < limit; index += 1) {
+        visit(children[index], depth + 1);
+      }
+      if (children.length > limit) {
+        add(session, depth + 1, true);
+      }
+    };
+    for (const row of rows) {
+      visit(row, 0);
+    }
+    return entries;
   }
 
   renderZero(text, actionLabel, action) {
@@ -2806,11 +3145,29 @@ class ProjectBoard {
   }
 
   isSectionCollapsed(columnKey, sectionId) {
+    if (this.query.trim()) {
+      return this.searchCollapsedSections.has(this.sectionCollapseKey(columnKey, sectionId));
+    }
     return this.collapsedSections.has(this.sectionCollapseKey(columnKey, sectionId));
   }
 
   toggleSection(columnKey, sectionId, header, rowsContainer) {
     const key = this.sectionCollapseKey(columnKey, sectionId);
+    if (this.query.trim()) {
+      if (this.searchCollapsedSections.has(key)) {
+        this.searchCollapsedSections.delete(key);
+      } else {
+        this.searchCollapsedSections.add(key);
+      }
+      const collapsed = this.searchCollapsedSections.has(key);
+      header.classList.toggle("pb-sec-collapsed", collapsed);
+      header.setAttribute("aria-expanded", String(!collapsed));
+      header.querySelector(".pb-sec-toggle")?.replaceChildren(
+        chevronIcon(collapsed ? "right" : "down"),
+      );
+      rowsContainer.hidden = collapsed;
+      return;
+    }
     const collapsed = !this.collapsedSections.has(key);
     if (collapsed) {
       this.collapsedSections.add(key);
@@ -2949,65 +3306,47 @@ class ProjectBoard {
     section.append(head);
 
     const body = el("div", "pb-col-body");
+    const windowed = this.rowWindow(body);
+    const groups = [];
+    let limited = false;
+    let eligible = 0;
+    const updateCount = () => {
+      const shown = groups.reduce((sum, group) => sum + group.shown, 0);
+      const older = Math.max(0, total - eligible);
+      section.dataset.pbOlder = String(older);
+      count.firstChild.textContent = `${shown}/${total}`;
+      if (more) {
+        more.textContent = `${this.t.tipOlder} ${older} ${this.t.tipOlderSuffix}`;
+      }
+    };
+    let more;
     for (const group of column.sections) {
-      if (
-        this.prefs.showOlder === false &&
-        this.prefs.filter !== "onlyArchived" &&
-        group.id === "older"
-      ) {
+      if (!this.showSection(group)) {
         continue;
       }
-      const expanded = this.expandedColumns.has(column.key);
-      const limit = this.prefs.colLimit;
-      const rows =
-        expanded || !limit
-          ? group.rows
-          : group.rows.slice(0, Math.max(0, limit - countRowsBefore(column, group.id, limit)));
-      if (!rows.length) {
-        continue;
+      const limit = this.expandedColumns.has(column.key) ? 0 : this.prefs.colLimit;
+      const rows = limit
+        ? group.rows.slice(0, Math.max(0, limit - countRowsBefore(column, group.id, limit)))
+        : group.rows;
+      limited ||= rows.length < group.rows.length;
+      if (rows.length) {
+        eligible += rows.length;
+        groups.push(this.renderSection(body, column.key, group, rows, windowed, false, updateCount));
       }
-      const collapsed = this.isSectionCollapsed(column.key, group.id);
-      const sectionNode = el("div", collapsed ? "pb-sec pb-sec-collapsed" : "pb-sec");
-      sectionNode.setAttribute("role", "button");
-      sectionNode.setAttribute("tabindex", "0");
-      sectionNode.setAttribute("aria-expanded", String(!collapsed));
-      sectionNode.append(el("span", "pb-sec-dot"));
-      sectionNode.append(el("span", "pb-sec-label", this.sectionText(group.id, rows[0])));
-      sectionNode.append(this.sectionChevron(collapsed));
-      sectionNode.append(el("span", "pb-sec-rule"));
-      sectionNode.append(el("span", "pb-sec-count", String(group.rows.length)));
-      const rowsWrap = el("div", "pb-sec-rows");
-      rowsWrap.hidden = collapsed;
-      for (const row of rows) {
-        rowsWrap.append(this.renderSessionBlock(row, 0, group.id));
-      }
-      const onToggle = () => {
-        this.toggleSection(column.key, group.id, sectionNode, rowsWrap);
-      };
-      sectionNode.addEventListener("click", onToggle);
-      sectionNode.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onToggle();
-        }
-      });
-      body.append(sectionNode, rowsWrap);
     }
     if (!column.sections.length) {
       body.append(el("div", "pb-empty-col", this.t.emptyColumn));
     }
     section.append(body);
-    const shown = this.visibleRowCount(section);
-    count.firstChild.textContent = `${shown}/${total}`;
-    if (this.prefs.colLimit > 0 && !this.expandedColumns.has(column.key) && total > shown) {
-      const more = el("button", "pb-more");
-      more.textContent = `${this.t.tipOlder} ${total - shown} ${this.t.tipOlderSuffix}`;
+    if (limited) {
+      more = el("button", "pb-more");
       more.addEventListener("click", () => {
         this.expandedColumns.add(column.key);
-        this.renderBoard();
+        this.renderBoardPreservingScroll();
       });
       body.append(more);
     }
+    updateCount();
     return section;
   }
 
@@ -3078,8 +3417,12 @@ class ProjectBoard {
       }
       failed = true;
       const next = fallback?.();
-      if (next && img.parentNode) {
-        img.replaceWith(next);
+      if (next) {
+        if (img.parentNode) {
+          img.replaceWith(next);
+        }
+      } else if (img.parentNode) {
+        img.remove();
       }
     };
     img.addEventListener("error", fail);
@@ -3111,66 +3454,84 @@ class ProjectBoard {
     );
   }
 
-  renderSessionBlock(session, depth = 0, sectionId = "") {
+  hasTreeFilter() {
+    return Boolean(
+      this.query.trim() || this.prefs.activityOnly || this.prefs.statuses?.length ||
+      (this.prefs.status && this.prefs.status !== "all"),
+    );
+  }
+
+  childrenExpanded(session) {
+    if (this.hasTreeFilter() && session.children?.length) {
+      return !this.searchCollapsedChildren.has(session.id);
+    }
+    return Boolean(
+      session.children?.length &&
+      !this.collapsedChildren.has(session.id) &&
+      (!this.childrenDefaultCollapsed(session) || this.expandedSubagentParents.has(session.id)),
+    );
+  }
+
+  renderMoreChildren(session) {
+    const more = el("button", "pb-sub-more", this.t.showMoreSubSessions(session.children.length - 5));
+    more.type = "button";
+    more.hidden = this.hasTreeFilter() || this.expandedChildLists.has(session.id) ||
+      session.children.length <= 5;
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.expandedChildLists.add(session.id);
+      this.renderBoardPreservingScroll(this.lastColumns);
+    });
+    return more;
+  }
+
+  renderSessionBlock(session, depth = 0, sectionId = "", includeChildren = true) {
     const block = el("div", "pb-thread");
     const row = this.renderRow(session, depth, sectionId);
     if (depth > 0) {
       row.classList.add("pb-row-child");
+      block.dataset.child = "";
     }
     if (session.pinCopy) {
       row.dataset.pinCopy = "true";
       row.dataset.sourceId = session.sourceId || "";
     }
     block.append(row);
-    if (session.children?.length) {
-      const all = session.children;
-      const showAll = this.expandedChildLists.has(session.id);
-      const children = el("div", "pb-thread-children");
-      const blocks = all.map((child) => this.renderSessionBlock(child, depth + 1));
-      blocks.forEach((child, index) => {
-        children.append(child);
-        if (index >= 5 && !showAll) {
-          child.hidden = true;
-        }
-      });
-      const more = el("button", "pb-sub-more", this.t.showMoreSubSessions(all.length - 5));
-      more.type = "button";
-      more.hidden = showAll || all.length <= 5;
-      more.addEventListener("click", (event) => {
-        event.stopPropagation();
-        this.expandedChildLists.add(session.id);
-        for (const child of blocks) {
-          child.hidden = false;
-        }
-        more.hidden = true;
-      });
-      children.append(more);
-      const defaultCollapsed = this.childrenDefaultCollapsed(session);
-      children.hidden =
-        this.collapsedChildren.has(session.id) ||
-        (defaultCollapsed && !this.expandedSubagentParents.has(session.id));
-      block.append(children);
-      const toggle = row.querySelector(".pb-sub-toggle");
-      toggle?.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const expand = children.hidden;
-        children.hidden = !expand;
-        if (expand) {
-          this.expandedSubagentParents.add(session.id);
-          this.collapsedChildren.delete(session.id);
+    if (!session.children?.length) {
+      return block;
+    }
+    const expanded = this.childrenExpanded(session);
+    row.querySelector(".pb-sub-toggle").addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (this.hasTreeFilter()) {
+        if (expanded) {
+          this.searchCollapsedChildren.add(session.id);
         } else {
-          this.expandedSubagentParents.delete(session.id);
-          this.collapsedChildren.add(session.id);
+          this.searchCollapsedChildren.delete(session.id);
         }
-        const chevron = toggle.querySelector("svg");
-        chevron?.replaceWith(chevronIcon(expand ? "down" : "right"));
-        toggle.title = expand
-          ? this.t.collapseSubSessions(all.length)
-          : this.t.expandSubSessions(all.length);
-        // Re-render so the parent aggregate chip is added/removed with the
-        // panel's own child expansion, independent of the sidebar.
-        this.renderBoardPreservingScroll();
-      });
+        this.renderBoardPreservingScroll(this.lastColumns);
+        return;
+      }
+      if (expanded) {
+        this.expandedSubagentParents.delete(session.id);
+        this.collapsedChildren.add(session.id);
+      } else {
+        this.expandedSubagentParents.add(session.id);
+        this.collapsedChildren.delete(session.id);
+      }
+      this.renderBoardPreservingScroll(this.lastColumns);
+    });
+    if (includeChildren) {
+      const children = el("div", "pb-thread-children");
+      children.hidden = !expanded;
+      const showAll = this.hasTreeFilter() || this.expandedChildLists.has(session.id);
+      for (const [index, child] of session.children.entries()) {
+        const childBlock = this.renderSessionBlock(child, depth + 1);
+        childBlock.hidden = index >= 5 && !showAll;
+        children.append(childBlock);
+      }
+      children.append(this.renderMoreChildren(session));
+      block.append(children);
     }
     return block;
   }
@@ -3197,12 +3558,23 @@ class ProjectBoard {
       stack.dataset.groupAvatarMode = mode;
       const stackMembers = (session.children || []).filter((member) => member.groupMember);
       if (preset) {
+        const groupFallback = () => {
+          const groupIcon = officialIcon("group-outline", 15);
+          if (groupIcon) {
+            groupIcon.classList.add("pb-group-icon");
+            return groupIcon;
+          }
+          return el("span", "pb-group-avatar pb-group-avatar-fallback", "群");
+        };
         const image = this.createIconImage(
-          "", `assets/group-avatars/${preset[1]}.webp`, "pb-group-preset", "", "",
+          "",
+          `assets/group-avatars/${preset[1]}.webp`,
+          "pb-group-preset",
+          "",
+          "",
+          groupFallback,
         );
-        if (image) {
-          stack.append(image);
-        }
+        stack.append(image || groupFallback());
       }
       const shown = stackMembers.slice(0, mode === "stack" ? 3 : 4);
       for (const [index, member] of (preset ? [] : shown).entries()) {
@@ -3310,11 +3682,22 @@ class ProjectBoard {
       pinMark.append(officialIcon("pin-fill", 12));
       title.append(pinMark);
     }
-    const titleText = el(
-      "span",
-      "pb-row-title-text",
-      session.title || session.nativeId || session.id,
-    );
+    const titleText = el("span", "pb-row-title-text");
+    const label = session.title || session.nativeId || session.id;
+    const query = this.query.trim();
+    if (query) {
+      const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const matches = label.matchAll(new RegExp(escaped, "giu"));
+      let offset = 0;
+      for (const match of matches) {
+        titleText.append(document.createTextNode(label.slice(offset, match.index)));
+        titleText.append(el("mark", "pb-search-highlight", match[0]));
+        offset = match.index + match[0].length;
+      }
+      titleText.append(document.createTextNode(label.slice(offset)));
+    } else {
+      titleText.textContent = label;
+    }
     if (roleLabel && session.title !== roleLabel) {
       const roleChip = el("span", "pb-row-role-name", roleLabel);
       roleChip.title = roleLabel;
@@ -3322,7 +3705,7 @@ class ProjectBoard {
     }
     title.append(titleText);
     if (this.prefs.view === "list" && session.cwd) {
-      const rowProject = effectiveProjectKey(session, this.workspaces());
+      const rowProject = effectiveProjectKey(session, this.workspaces(), this.workspaceMemberships);
       title.append(
         el(
           "span",
@@ -3411,12 +3794,7 @@ class ProjectBoard {
     lead.append(title);
     row.append(lead);
 
-    const hasChildren = Boolean(session.children?.length);
-    const childrenDefaultCollapsed = hasChildren && this.childrenDefaultCollapsed(session);
-    const panelChildrenExpanded =
-      hasChildren &&
-      !this.collapsedChildren.has(session.id) &&
-      (!childrenDefaultCollapsed || this.expandedSubagentParents.has(session.id));
+    const panelChildrenExpanded = this.childrenExpanded(session);
     const childUnreadCount = (session.children || []).filter((child) => child.unread).length;
     const summaryCompleted = Number(session.childSummary?.completed) || 0;
     const aggregateCompleted = panelChildrenExpanded
@@ -3443,7 +3821,6 @@ class ProjectBoard {
     }
 
     if (session.children?.length) {
-      const defaultCollapsed = childrenDefaultCollapsed;
       const expanded = panelChildrenExpanded;
       const count = session.children.length;
       const sub = el("button", "pb-sub-toggle");
@@ -3652,7 +4029,7 @@ class ProjectBoard {
   }
 
   sidebarWorkspaceContext(session) {
-    const key = effectiveProjectKey(session, this.workspaces());
+    const key = effectiveProjectKey(session, this.workspaces(), this.workspaceMemberships);
     return {
       key,
       title: this.columnLabels?.get(key) || this.projectLabel(key) || "",
@@ -4187,7 +4564,7 @@ class ProjectBoard {
     const scratchProjects = new Set();
     const workspaces = this.workspaces();
     for (const session of this.sessions) {
-      const projectPath = effectiveProjectKey(session, workspaces);
+      const projectPath = effectiveProjectKey(session, workspaces, this.workspaceMemberships);
       if (!projectPath) {
         continue;
       }
@@ -4390,17 +4767,6 @@ class ProjectBoard {
     this.updateHeaderButtons();
   }
 
-  visibleRowCount(node) {
-    if (!node) {
-      return 0;
-    }
-    return [...node.querySelectorAll(".pb-row")].filter(
-      (row) =>
-        !row.hasAttribute("data-pin-copy") &&
-        !row.closest(".pb-thread[hidden]") &&
-        !row.closest(".pb-thread-children[hidden]"),
-    ).length;
-  }
 
   showRowTip(session, row) {
     const tip = this.tipNode;
@@ -4439,7 +4805,12 @@ class ProjectBoard {
       return;
     }
     const total = column.total;
-    const shown = this.visibleRowCount(node);
+    const shown = Number.parseInt(node.querySelector(".pb-count")?.textContent, 10) || 0;
+    const olderAttr = node.dataset.pbOlder;
+    const olderCount =
+      olderAttr !== undefined && olderAttr !== ""
+        ? Number.parseInt(olderAttr, 10)
+        : Math.max(0, total - shown);
     const created =
       column.createdAtMs && Number.isFinite(column.createdAtMs)
         ? absoluteTime(column.createdAtMs, this.locale)
@@ -4468,12 +4839,12 @@ class ProjectBoard {
     if (harnesses.length) {
       tip.append(el("div", "pb-tip-line pb-tip-dim", harnesses.map(harnessName).join(" · ")));
     }
-    if (total > shown) {
+    if (Number.isFinite(olderCount) && olderCount > 0) {
       tip.append(
         el(
           "div",
           "pb-tip-line pb-tip-dim",
-          `${this.t.tipOlder} ${total - shown} ${this.t.tipOlderSuffix}`,
+          `${this.t.tipOlder} ${olderCount} ${this.t.tipOlderSuffix}`,
         ),
       );
     }
@@ -4633,6 +5004,7 @@ class ProjectBoard {
     if (this.disposed) {
       return;
     }
+    this.prefsDirty = true;
     window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       this.saveTimer = 0;
@@ -4645,6 +5017,7 @@ class ProjectBoard {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = 0;
     }
+    this.prefsDirty = false;
     if (!this.api?.storage?.set) {
       return this.saveQueue;
     }
@@ -4653,17 +5026,52 @@ class ProjectBoard {
     if (this.savedBoardPrefsValues.length > 8) {
       this.savedBoardPrefsValues.shift();
     }
-    // settings.set replaces the whole values object; keep codexHome/sources/demoStates.
-    const nextValues = Object.assign({}, this.values, { boardPrefs: value });
-    this.values = nextValues;
+    this.pendingPrefsWrites += 1;
     this.saveQueue = this.saveQueue
       .then(async () => {
-        const saved = await this.api.storage.set(nextValues);
-        if (saved && typeof saved === "object") {
-          this.values = saved;
+        let preferObserved = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          // settings.set replaces the whole values object. Re-read before every
+          // write so a stale board snapshot never restores mobileEnabled or
+          // other settings changed by the host or another client.
+          let latest = null;
+          if (!preferObserved) {
+            try {
+              latest = await this.api.storage.get();
+            } catch {
+              latest = null;
+            }
+          }
+          const base = preferObserved
+            ? this.values
+            : latest && typeof latest === "object"
+              ? latest
+              : this.values;
+          preferObserved = false;
+          const nextValues = Object.assign({}, base, { boardPrefs: value });
+          const seq = this.valuesSeq;
+          try {
+            const saved = await this.api.storage.set(nextValues);
+            if (saved && typeof saved === "object" && this.valuesSeq === seq) {
+              this.values = saved;
+            }
+            if (this.valuesSeq === seq) {
+              return;
+            }
+            // A settings change arrived while this write was in flight; merge
+            // the board preferences onto that newer snapshot and write again.
+            preferObserved = true;
+          } catch (error) {
+            if (attempt === 2 || !/revision|conflict|stale/iu.test(String(error))) {
+              return;
+            }
+          }
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        this.pendingPrefsWrites -= 1;
+      });
     return this.saveQueue;
   }
 
@@ -5215,10 +5623,161 @@ function buildDemoSessions() {
 
 export async function mountBoard(root, api) {
   const board = new ProjectBoard(root, api);
-  await board.start();
-  return () => board.cleanup();
+  try {
+    await board.start();
+  } catch (error) {
+    board.cleanup();
+    throw error;
+  }
+  let cleaned = false;
+  return () => {
+    if (cleaned) {
+      return;
+    }
+    cleaned = true;
+    board.cleanup();
+  };
 }
 
 export async function mount(root, api) {
-  return mountBoard(root, api);
+  if (api.hostTarget !== "web" || !isMobileDevice(root.ownerDocument.defaultView)) {
+    return mountBoard(root, api);
+  }
+  let controller = null;
+  let active = null;
+  let disposed = false;
+  let failed = false;
+  let failedKind = "error";
+  let stopWatch = null;
+  let stopLocale = null;
+  let locale = api.locale;
+  const resetRoot = () => {
+    root.style.removeProperty("height");
+    root.style.removeProperty("width");
+    root.style.removeProperty("display");
+    root.style.removeProperty("min-width");
+    root.style.removeProperty("min-height");
+    if (root.parentElement) {
+      root.parentElement.style.removeProperty("min-height");
+    }
+  };
+  const clearView = () => {
+    controller?.abort();
+    controller = null;
+    root.replaceChildren();
+    resetRoot();
+  };
+  const renderStatus = (kind) => {
+    root.replaceChildren();
+    resetRoot();
+    if (kind === "settings" || kind === "error") {
+      failedKind = kind;
+    }
+    const messages = extendedMessages(locale);
+    const node = el("div", "pb-mobile-disabled");
+    node.setAttribute("role", "status");
+    node.setAttribute("aria-live", "polite");
+    if (kind === "disabled") {
+      node.textContent = messages.mobileDisabled;
+    } else {
+      node.textContent = `${
+        kind === "settings" ? messages.mobileSettingsFailed : messages.mobileLoadFailed
+      } `;
+      const retry = el("button", "pb-mobile-retry", messages.retry);
+      retry.type = "button";
+      retry.addEventListener("click", () => {
+        if (disposed) {
+          return;
+        }
+        if (kind === "settings") {
+          stopWatch?.();
+          stopWatch = null;
+          void beginWatch();
+          return;
+        }
+        apply(true);
+      });
+      node.append(retry);
+    }
+    root.append(node);
+  };
+  const mountEnabled = () => {
+    controller = new root.ownerDocument.defaultView.AbortController();
+    const current = controller;
+    root.replaceChildren();
+    resetRoot();
+    mountBoard(root, { ...api, signal: current.signal }).catch(() => {
+      if (disposed || controller !== current) {
+        return;
+      }
+      current.abort();
+      controller = null;
+      active = false;
+      failed = true;
+      renderStatus("error");
+    });
+  };
+  const apply = (enabled, unavailable) => {
+    if (disposed) {
+      return;
+    }
+    if (unavailable) {
+      clearView();
+      active = false;
+      failed = true;
+      renderStatus("settings");
+      return;
+    }
+    if (enabled === active && !failed) {
+      return;
+    }
+    active = enabled;
+    failed = false;
+    clearView();
+    if (!enabled) {
+      renderStatus("disabled");
+      return;
+    }
+    mountEnabled();
+  };
+  const beginWatch = async () => {
+    const stop = await watchMobileEnabled(api.storage, api.signal, apply);
+    if (disposed || api.signal.aborted) {
+      stop();
+      return;
+    }
+    stopWatch = stop;
+  };
+  stopLocale = api.onLocaleChange?.((nextLocale) => {
+    if (disposed || active === true) {
+      return;
+    }
+    locale = nextLocale;
+    renderStatus(failed ? failedKind : "disabled");
+  }) || null;
+  await beginWatch();
+  if (disposed) {
+    stopWatch?.();
+    stopWatch = null;
+    stopLocale?.();
+    return () => {};
+  }
+  const cleanup = () => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    stopWatch?.();
+    stopWatch = null;
+    stopLocale?.();
+    stopLocale = null;
+    clearView();
+    api.signal.removeEventListener("abort", cleanup);
+  };
+  if (api.signal.aborted) {
+    cleanup();
+  } else {
+    api.signal.addEventListener("abort", cleanup, { once: true });
+  }
+  return cleanup;
 }
